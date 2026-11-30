@@ -428,6 +428,8 @@ module Api
     end
 
     def refresh_execution!(execution)
+      # Remote Agent reports update the Rails projection independently of API reads.
+      return execution if @workspace.remote_workspace_placement.present?
       return execution unless execution.state == "running" || execution.finished_at.nil?
       result = runner.request(:get, "/executions/#{execution.ref}")
       previous_state = execution.state
@@ -483,6 +485,8 @@ module Api
     end
     def remote_observation_sleep = sleep(REMOTE_OBSERVATION_INTERVAL_SECONDS)
     def refresh_workspace_executions!
+      return if @workspace.remote_workspace_placement.present?
+
       @workspace.workspace_executions.where(state: "running").find_each { |execution| refresh_execution!(execution) }
     end
     def set_workspace = @workspace = current_user.workspaces.find_by_public_ref(params[:ref] || params[:workspace_ref]) || raise(ActiveRecord::RecordNotFound)

@@ -184,6 +184,39 @@ RSpec.describe "Workspace execution observation", type: :request do
     post "/api/workspaces/#{Workspace.last.ref}/executions", params: { command: "test" }.to_json, headers: json_headers(@raw_token)
     assert_equal "running", json_body.fetch("state")
   end
+
+  context "with a running hosted execution" do
+    before do
+      stub_runner(terminal_state: "running")
+      stub_const("Api::WorkspacesController::EXECUTION_OBSERVATION_WINDOW_SECONDS", 0)
+      post "/api/workspaces", params: {}.to_json, headers: json_headers(@raw_token)
+      @workspace_ref = json_body.fetch("ref")
+      post "/api/workspaces/#{@workspace_ref}/executions", params: { command: "test" }.to_json, headers: json_headers(@raw_token)
+      expect(response).to have_http_status(:created)
+      expect(json_body).to include("ref" => "WSE-test", "state" => "running")
+      allow_any_instance_of(WorkspaceRunnerClient).to receive(:request).with(:get, "/executions/WSE-test").and_return(execution_result(state: "exited"))
+    end
+
+    it "refreshes status from the runner on the workspace-scoped route" do
+      get "/api/workspaces/#{@workspace_ref}/executions/WSE-test", headers: json_headers(@raw_token)
+      expect(response).to have_http_status(:ok)
+      expect(json_body).to include("state" => "exited", "exit_code" => 0)
+    end
+
+    it "refreshes status from the runner on the execution-ref route" do
+      get "/api/workspace-executions/WSE-test", headers: json_headers(@raw_token)
+      expect(response).to have_http_status(:ok)
+      expect(json_body).to include("state" => "exited", "exit_code" => 0)
+    end
+
+    it "refreshes status from the runner before reading the transcript" do
+      post "/api/workspaces/#{@workspace_ref}/transcript", params: {}.to_json, headers: json_headers(@raw_token)
+      expect(response).to have_http_status(:ok)
+      expect(json_body.fetch("events")).to include(include("execution" => "WSE-test", "state" => "exited", "exit_code" => 0))
+      expect(WorkspaceExecution.find_by!(ref: "WSE-test").state).to eq("exited")
+    end
+  end
+
   it "persists execution selection and foreground session in the current work context" do
     stub_runner(terminal_state: "running")
     post "/api/workspaces", params: {}.to_json, headers: json_headers(@raw_token)

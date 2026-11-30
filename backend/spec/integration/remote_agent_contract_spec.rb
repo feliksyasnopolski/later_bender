@@ -311,6 +311,18 @@ RSpec.describe "Remote Agent contract", type: :request do
     post "/api/remote-agent/operations/#{execution.remote_operation_id}/result", params: result.to_json, headers: json_headers(session_token)
     expect(response).to have_http_status(:ok)
     expect(execution.reload.remote_start_accepted_at).to be_present
+
+    expect(WorkspaceRunnerClient).not_to receive(:new)
+    get "/api/workspaces/#{workspace.ref}/executions/#{execution.ref}", headers: json_headers(@raw_token)
+    expect(response).to have_http_status(:ok)
+    expect(json_body).to include("state" => "running", "stdout" => include("data" => "remote", "inline_complete" => false))
+    get "/api/workspace-executions/#{execution.ref}", headers: json_headers(@raw_token)
+    expect(response).to have_http_status(:ok)
+    expect(json_body).to include("state" => "running", "stdout" => include("data" => "remote", "inline_complete" => false))
+    post "/api/workspaces/#{workspace.ref}/transcript", params: {}.to_json, headers: json_headers(@raw_token)
+    expect(response).to have_http_status(:ok)
+    expect(json_body.fetch("events")).to include(include("execution" => execution.ref, "state" => "running"))
+
     post "/api/remote-agent/heartbeat", params: advertisement.merge("capabilities" => advertisement.fetch("capabilities").merge("execution_status_poll" => true)).to_json, headers: json_headers(session_token)
     expect(response).to have_http_status(:ok)
     get "/api/remote-agent/operations", headers: json_headers(session_token)
