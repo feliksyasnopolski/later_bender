@@ -29,10 +29,15 @@ class RemoteAgentTransport
       .where("workspace_executions.remote_start_accepted_at IS NULL OR workspace_executions.remote_next_poll_at IS NULL OR workspace_executions.remote_next_poll_at <= ?", Time.current)
       .includes(workspace: :remote_workspace_placement).order(:created_at)
     data_operations = RemoteWorkspaceOperation.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy)
-      .where(remote_workspace_placements: { remote_agent_id: agent.id }, state: %w[pending running]).includes(:workspace).order(:created_at)
+      .where(remote_workspace_placements: { remote_agent_id: agent.id }, state: %w[pending running])
+    files = data_operations.where(kind: RemoteWorkspaceFiles::KINDS, workspaces: { state: "ready" }, remote_workspace_placements: { executor: "native", state: "ready" })
+    data_operations = data_operations.where.not(kind: RemoteWorkspaceFiles::KINDS)
+    data_operations = data_operations.or(files) if agent.capabilities["https_workspace_files"] == true
+    data_operations = data_operations.includes(:workspace).order(:created_at)
     placements.map(&:prepare_payload) + data_operations.map { |operation|
       operation.update!(state: "running") if operation.state == "pending"
-      { "type" => operation.kind, "workspace" => operation.workspace.ref, "operation_id" => operation.operation_id, "spec_hash" => operation.spec_hash, "spec" => operation.spec }
+      payload = { "type" => operation.kind, "workspace" => operation.workspace.ref, "operation_id" => operation.operation_id, "spec_hash" => operation.spec_hash }
+      payload.merge(RemoteWorkspaceFiles::KINDS.include?(operation.kind) ? RemoteWorkspaceFiles.offer(operation, agent) : { "spec" => operation.spec })
     } + executions.map { |execution|
       placement = execution.workspace.remote_workspace_placement
       if execution.cancel_operation_id.present?
@@ -87,9 +92,7 @@ class RemoteAgentTransport
     if remote_operation
       raise ArgumentError unless payload.fetch("workspace") == remote_operation.workspace.ref
       raise ArgumentError unless payload.fetch("spec_hash") == remote_operation.spec_hash
-      result = payload.except("operation_id", "workspace", "spec_hash", "status")
-      result["range"] = JSON.parse(result.delete("range_json")) if result["range_json"]
-      remote_operation.update!(state: payload.fetch("status") == "failed" ? "failed" : "succeeded", result:, error_message: payload["message"])
+      apply_data_result!(remote_operation, agent, payload)
       return { "operation_id" => operation_id, "workspace" => remote_operation.workspace.ref, "state" => remote_operation.state }
     end
 
@@ -102,6 +105,13 @@ class RemoteAgentTransport
     raise ArgumentError unless payload.fetch("spec_hash") == execution.spec_hash
     apply_execution_result!(execution, payload)
     { "operation_id" => operation_id, "workspace" => execution.workspace.ref, "execution" => execution.ref, "state" => execution.state }
+  end
+
+  def self.apply_data_result!(operation, agent, payload)
+    return RemoteWorkspaceFiles.accept_control!(operation, agent, payload) if RemoteWorkspaceFiles::KINDS.include?(operation.kind)
+
+    result = payload.except("operation_id", "workspace", "spec_hash", "status")
+    operation.update!(state: payload.fetch("status") == "failed" ? "failed" : "succeeded", result:, error_message: payload["message"])
   end
 
   def self.current_agent!(session, agent = nil)

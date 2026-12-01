@@ -95,7 +95,10 @@ module Api
       payload = request_payload
       file = find_file(payload.fetch("file"))
       path = payload["path"].presence || "/workspace/#{file.filename}"
-      return remote_file_operation("put_file", payload.merge("path" => path, "file" => file.ref, "filename" => file.filename, "media_type" => file.media_type, "byte_size" => file.byte_size, "sha256" => file.sha256)) if @workspace.remote_workspace_placement.present?
+      if @workspace.remote_workspace_placement.present?
+        return remote_file_operation("put_file", { "path" => path, "file" => file.ref, "stored_file_id" => file.id,
+          "byte_size" => file.byte_size, "sha256" => file.sha256, "overwrite" => payload["overwrite"] == true })
+      end
       result = runner.request(:post, "/workspaces/#{@workspace.runner_handle}/files", payload.merge("bytes_base64" => Base64.strict_encode64(file.original.download), "filename" => file.filename, "media_type" => file.media_type))
       result = verified_file_import_result(result, file)
       @workspace.append_event!("file_imported", result.merge("file" => file.ref))
@@ -105,14 +108,19 @@ module Api
     end
 
     def read_file
-      return remote_file_operation("read_file", request_payload) if @workspace.remote_workspace_placement.present?
+      if @workspace.remote_workspace_placement.present?
+        return remote_file_operation("read_file", remote_file_read_spec(request_payload))
+      end
       render json: runner.request(:post, "/workspaces/#{@workspace.runner_handle}/file-read", request_payload).merge("workspace" => @workspace.ref)
     rescue WorkspaceRunnerClient::Unavailable => e
       render_runner_error(e)
     end
     def promote_file
       payload = request_payload
-      return remote_file_operation("promote_file", payload.merge("path" => workspace_relative_path(payload.fetch("path")))) if @workspace.remote_workspace_placement.present?
+      if @workspace.remote_workspace_placement.present?
+        project = current_user.projects.find_by!(slug: payload.fetch("project"))
+        return remote_file_operation("promote_file", payload.slice("path", "filename", "tags").merge("project_id" => project.id))
+      end
       promotion_payload = payload.merge("path" => workspace_relative_path(payload.fetch("path")))
       result = runner.request(:post, "/workspaces/#{@workspace.runner_handle}/file-promote", promotion_payload)
       project = current_user.projects.find_by!(slug: payload.fetch("project"))
@@ -122,6 +130,8 @@ module Api
       render json: { ref: file.ref, filename: file.filename, media_type: file.media_type, byte_size: file.byte_size, sha256: file.sha256 }
     rescue ArgumentError
       render json: { error: { code: "validation_failed", message: "Invalid file bytes" } }, status: :unprocessable_content
+    rescue WorkspaceRunnerClient::Unavailable => e
+      render_runner_error(e)
     end
 
     def execute
@@ -372,32 +382,44 @@ module Api
 
     def runner = (@runner ||= WorkspaceRunnerClient.new)
 
-    def remote_file_operation(kind, payload)
+    def remote_file_read_spec(payload)
+      spec = payload.slice("path", "format", "cursor", "locator")
+      if spec.key?("cursor") && !spec["cursor"].to_s.match?(/\A\d{1,19}\z/)
+        raise WorkspaceRunnerClient::Unavailable.new("Invalid file cursor", code: "invalid_cursor")
+      end
+      spec["cursor"] = spec["cursor"].to_s if spec.key?("cursor")
+      if (locator = spec["locator"])
+        unless !spec.key?("cursor") && locator.respond_to?(:key?) && locator["kind"] == "lines" &&
+            [ locator["start"], locator["end"] ].all? { |bound| bound.is_a?(Integer) && bound.between?(1, 2**53 - 1) } && locator["start"] <= locator["end"]
+          raise WorkspaceRunnerClient::Unavailable.new("Invalid line range", code: "invalid_range")
+        end
+        spec["locator"] = locator.slice("kind", "start", "end")
+      end
+      if spec["format"] && !%w[auto text base64].include?(spec["format"])
+        raise WorkspaceRunnerClient::Unavailable.new("Invalid file format", code: "invalid_format")
+      end
+      spec
+    end
+
+    def remote_file_operation(kind, spec)
       placement = @workspace.remote_workspace_placement
       raise WorkspaceRunnerClient::Unavailable.new("Workspace is not ready", code: "workspace_not_ready") unless @workspace.state == "ready" && placement&.state == "ready"
       raise WorkspaceRunnerClient::Unavailable.new("Remote Workspace target is offline", code: "workspace_unavailable") unless placement.remote_agent.online?
-      spec = payload.stringify_keys
+      unless placement.executor == "native" && placement.remote_agent.capabilities["https_workspace_files"] == true
+        raise WorkspaceRunnerClient::Unavailable.new("Workspace target does not support HTTPS File transfers", code: "capability_unavailable")
+      end
+      unless spec["path"].is_a?(String) && spec["path"].bytesize.between?(1, 4096) && !spec["path"].include?("\0")
+        raise WorkspaceRunnerClient::Unavailable.new("Invalid Workspace path", code: "path_invalid")
+      end
       operation = @workspace.remote_workspace_operations.create!(operation_id: "WSOP-#{SecureRandom.hex(16)}", kind:, spec_hash: Digest::SHA256.hexdigest(JSON.generate(spec)), spec:)
       observe_remote_operation(window: REMOTE_OPERATION_OBSERVATION_WINDOW_SECONDS) { operation.reload; %w[succeeded failed].include?(operation.state) }
       operation.reload
       raise WorkspaceRunnerClient::Unavailable.new(operation.error_message.presence || "Remote Workspace operation failed", code: operation.result["code"] || "workspace_unavailable") if operation.state == "failed"
-      return render json: { "status" => "pending", "workspace" => @workspace.ref, "operation_id" => operation.operation_id }, status: :accepted unless operation.state == "succeeded"
-      result = operation.result.merge("workspace" => @workspace.ref)
-      result["status"] = "succeeded"
-      if kind == "put_file"
-        file = find_file(payload.fetch("file"))
-        result = verified_file_import_result(result, file)
-        result.merge!("file" => payload["file"], "path" => payload["path"])
-        @workspace.append_event!("file_imported", result.slice("file", "path", "byte_size", "sha256"))
-      elsif kind == "read_file"
-        %w[chunk_byte_size total_byte_size].each do |key|
-          result[key] = Integer(result.fetch(key)) if result.key?(key)
-        rescue ArgumentError, TypeError
-          raise WorkspaceRunnerClient::Unavailable.new("Remote Workspace returned an invalid file size", code: "workspace_unavailable")
-        end
-      elsif kind == "promote_file"
-        @workspace.append_event!("file_promoted", result.slice("ref", "path", "byte_size", "sha256"))
+      if kind == "read_file" && operation.state != "succeeded"
+        raise WorkspaceRunnerClient::Unavailable.new("Workspace file read did not complete", code: "workspace_unavailable")
       end
+      return render json: { "status" => "pending", "workspace" => @workspace.ref, "operation_id" => operation.operation_id }, status: :accepted unless operation.state == "succeeded"
+      result = operation.result.merge("workspace" => @workspace.ref, "status" => "succeeded")
       render json: result
     rescue ActiveRecord::RecordInvalid => e
       raise WorkspaceRunnerClient::Unavailable.new(e.message, code: "validation_failed")
@@ -656,7 +678,7 @@ module Api
     end
     def render_runner_error(error)
       code = error.respond_to?(:code) && error.code.present? ? error.code : "workspace_unavailable"
-      status = %w[invalid_range invalid_cursor invalid_invocation not_text path_invalid path_not_found path_exists path_not_file credential_not_found credential_conflict credential_injection_failed target_not_found executor_unsupported capability_unavailable execution_not_running].include?(code) ? :unprocessable_content : :service_unavailable
+      status = %w[invalid_range invalid_cursor invalid_format file_too_large invalid_invocation not_text path_invalid path_not_found path_exists path_not_file credential_not_found credential_conflict credential_injection_failed target_not_found executor_unsupported capability_unavailable execution_not_running].include?(code) ? :unprocessable_content : :service_unavailable
       render json: { error: { code:, message: error.message } }, status:
     end
   end

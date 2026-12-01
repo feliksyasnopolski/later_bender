@@ -33,11 +33,12 @@ RSpec.describe RemoteAgentReleaseTarget do
   end
 
   it "fences legacy work across sessions but accepts outstanding results and replays the target" do
+    agent.update!(capabilities: agent.capabilities.merge("https_workspace_files" => true))
     session = new_session
     issued = legacy_placement
     issued_frame = RemoteAgentTransport.operations(session).fetch("operations").sole
     pending = legacy_placement
-    data = pending.workspace.remote_workspace_operations.create!(operation_id: "WSOP-#{SecureRandom.hex(16)}",
+    data = issued.workspace.remote_workspace_operations.create!(operation_id: "WSOP-#{SecureRandom.hex(16)}",
       kind: "read_file", spec: { "path" => "notes" }, spec_hash: "fixture")
 
     target = described_class.publish!(manifest_url)

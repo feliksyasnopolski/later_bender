@@ -1,7 +1,7 @@
 module Api
   class RemoteAgentProtocolController < ActionController::API
     require "base64"
-    before_action :set_session, only: %i[heartbeat operations operation_result workspace_credentials workspace_file_download workspace_file_upload]
+    before_action :set_session, only: %i[heartbeat operations operation_result workspace_credentials workspace_file_download workspace_file_upload workspace_file_read]
 
     def enroll
       payload = request_payload
@@ -87,9 +87,7 @@ module Api
       if remote_operation
         raise ArgumentError unless payload.fetch("operation_id") == remote_operation.operation_id
         raise ArgumentError unless payload.fetch("workspace") == remote_operation.workspace.ref && payload.fetch("spec_hash") == remote_operation.spec_hash
-        result = payload.except("operation_id", "workspace", "spec_hash", "status")
-        result["range"] = JSON.parse(result.delete("range_json")) if result["range_json"]
-        remote_operation.update!(state: payload.fetch("status") == "failed" ? "failed" : "succeeded", result:, error_message: payload["message"])
+        RemoteAgentTransport.apply_data_result!(remote_operation, RemoteAgentTransport.current_agent!(@session), payload)
         return render json: { operation_id: remote_operation.operation_id, workspace: remote_operation.workspace.ref, state: remote_operation.state }
       end
 
@@ -151,34 +149,44 @@ module Api
     end
 
     def workspace_file_download
-      workspace = @session.remote_agent.user.workspaces.legacy.find_by!(ref: params[:workspace_ref])
-      raise ActiveRecord::RecordNotFound unless workspace.remote_workspace_placement&.remote_agent_id == @session.remote_agent.id
-      operation = workspace.remote_workspace_operations.find_by!(operation_id: request.headers["X-Remote-Operation-Id"])
-      raise ActiveRecord::RecordNotFound unless operation.kind == "put_file" && operation.spec["file"] == params[:file_ref]
-      shorthand, number = params[:file_ref].to_s.split("-F", 2)
-      file = workspace.user.projects.where(shorthand: shorthand.to_s.upcase).joins(:stored_files).merge(StoredFile.where(number: number)).first!.stored_files.find_by!(number: number)
-      send_data file.original.download, filename: file.filename, type: file.media_type, disposition: "attachment"
+      file = RemoteWorkspaceFiles.canonical_file!(file_transfer!("put_file"), params[:file_ref])
+      blob = file.original.blob
+      response.headers["Content-Type"] = "application/octet-stream"
+      response.headers["Content-Length"] = file.byte_size.to_s
+      response.headers["Cache-Control"] = "no-store"
+      self.response_body = Enumerator.new { |stream| blob.download { |chunk| stream << chunk } }
+    rescue ActiveRecord::RecordNotFound, SecurityError
+      head :not_found
     end
 
     def workspace_file_upload
-      workspace = @session.remote_agent.user.workspaces.legacy.find_by!(ref: params[:workspace_ref])
-      raise ActiveRecord::RecordNotFound unless workspace.remote_workspace_placement&.remote_agent_id == @session.remote_agent.id
-      operation = workspace.remote_workspace_operations.find_by!(operation_id: request.headers["X-Remote-Operation-Id"])
-      raise ActiveRecord::RecordNotFound unless operation.kind == "promote_file"
-      return render json: operation.result if operation.state == "succeeded"
-      project = workspace.user.projects.find_by!(slug: operation.spec.fetch("project"))
-      bytes = request.body.read
-      expected_size = request.headers["X-Byte-Size"]
-      expected_sha = request.headers["X-SHA256"]
-      raise ArgumentError unless expected_size.to_i == bytes.bytesize && expected_sha.to_s == Digest::SHA256.hexdigest(bytes)
-      file = StoredFileBytesCreator.call(project:, bytes:, filename: operation.spec["filename"] || File.basename(operation.spec.fetch("path")), media_type: operation.spec["media_type"], tags: operation.spec["tags"])
-      operation.update!(state: "succeeded", result: { "ref" => file.ref, "filename" => file.filename, "media_type" => file.media_type, "byte_size" => file.byte_size, "sha256" => file.sha256 })
-      render json: operation.result
-    rescue KeyError, ArgumentError
+      operation = file_transfer!("promote_file")
+      RemoteWorkspaceFiles.accept_promotion!(operation, @session, request.body, request.headers["X-Byte-Size"].to_s, request.headers["X-SHA256"].to_s)
+      head :no_content
+    rescue ActiveRecord::RecordNotFound, SecurityError
+      head :not_found
+    rescue ArgumentError, ActiveRecord::RecordInvalid
+      render json: { error: { code: "validation_failed", message: "Invalid transfer" } }, status: :unprocessable_content
+    end
+
+    def workspace_file_read
+      RemoteWorkspaceFiles.accept_read!(file_transfer!("read_file"), @session, request.body)
+      head :no_content
+    rescue ActiveRecord::RecordNotFound, SecurityError
+      head :not_found
+    rescue ArgumentError, JSON::ParserError
       render json: { error: { code: "validation_failed", message: "Invalid transfer" } }, status: :unprocessable_content
     end
 
     private
+
+    def file_transfer!(kind)
+      raise ActiveRecord::RecordNotFound unless request.ssl?
+      raise ArgumentError unless request.get? || request.media_type == "application/octet-stream"
+
+      RemoteWorkspaceFiles.authorize!(session: @session, workspace_ref: params[:workspace_ref], kind:,
+        operation_id: request.headers["X-Remote-Operation-Id"], grant: request.headers["X-Remote-File-Grant"].to_s)
+    end
 
     def apply_execution_result!(execution, payload)
       status = payload.fetch("status")

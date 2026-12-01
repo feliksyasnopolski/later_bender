@@ -39,6 +39,7 @@ Rails.application.routes.draw do
     get "remote-agent/workspaces/:workspace_ref/credentials", to: "remote_agent_protocol#workspace_credentials"
     get "remote-agent/workspaces/:workspace_ref/files/:file_ref", to: "remote_agent_protocol#workspace_file_download"
     post "remote-agent/workspaces/:workspace_ref/file-upload", to: "remote_agent_protocol#workspace_file_upload"
+    post "remote-agent/workspaces/:workspace_ref/file-read", to: "remote_agent_protocol#workspace_file_read"
     resources :credentials, only: %i[index create show update destroy]
     resources :workspaces, only: %i[index create]
     get "workspaces/:ref", to: "workspaces#show"

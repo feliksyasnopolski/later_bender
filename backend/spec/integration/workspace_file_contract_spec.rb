@@ -1,6 +1,8 @@
 require "rails_helper"
 
 RSpec.describe "Workspace file and transcript contracts", type: :request do
+  include ActiveSupport::Testing::TimeHelpers
+
   before do
     user = User.create!(username: "workspace-contract", password: "password123")
     _token, @raw_token = ApiToken.issue!(user:, name: "workspace contract")
@@ -50,8 +52,7 @@ RSpec.describe "Workspace file and transcript contracts", type: :request do
     file = create_file(bytes)
     workspace = create_remote_workspace
     allow_any_instance_of(Api::WorkspacesController).to receive(:observe_remote_operation) do |_controller, **_kwargs, &condition|
-      operation = workspace.remote_workspace_operations.order(:created_at).last
-      operation.update!(state: "succeeded", result: { "byte_size" => bytes.bytesize.to_s, "sha256" => file.sha256 })
+      acknowledge_import(workspace, bytes.bytesize, file.sha256)
       condition.call
     end
 
@@ -66,7 +67,9 @@ RSpec.describe "Workspace file and transcript contracts", type: :request do
     workspace = create_remote_workspace
     allow_any_instance_of(Api::WorkspacesController).to receive(:observe_remote_operation) do |_controller, **_kwargs, &condition|
       operation = workspace.remote_workspace_operations.order(:created_at).last
-      operation.update!(state: "succeeded", result: { "path" => "note.txt", "format" => "text", "data" => "hello", "media_type" => "text/plain", "chunk_byte_size" => "5", "total_byte_size" => "5", "stream_complete" => true, "next_cursor" => nil })
+      operation.update!(state: "running")
+      session, = RemoteAgentSession.issue!(remote_agent: workspace.remote_workspace_placement.remote_agent)
+      RemoteWorkspaceFiles.accept_read!(operation, session, StringIO.new({ format: "text", data: "hello", chunk_byte_size: 5, total_byte_size: 5 }.to_json))
       condition.call
     end
 
@@ -80,8 +83,7 @@ RSpec.describe "Workspace file and transcript contracts", type: :request do
     file = create_file("remote bytes".b)
     workspace = create_remote_workspace
     allow_any_instance_of(Api::WorkspacesController).to receive(:observe_remote_operation) do |_controller, **_kwargs, &condition|
-      operation = workspace.remote_workspace_operations.order(:created_at).last
-      operation.update!(state: "succeeded", result: { "byte_size" => file.byte_size.to_s, "sha256" => "0" * 64 })
+      acknowledge_import(workspace, file.byte_size, "0" * 64)
       condition.call
     end
 
@@ -90,6 +92,73 @@ RSpec.describe "Workspace file and transcript contracts", type: :request do
     expect(response).to have_http_status(:service_unavailable)
     expect(json_body.dig("error", "code")).to eq("workspace_unavailable")
     expect(workspace.workspace_events.where(kind: "file_imported")).to be_empty
+  end
+
+  it "requires HTTPS, the current Agent, and a live grant for the exact download" do
+    bytes = "\x00\xffcontract".b
+    file = create_file(bytes)
+    workspace = create_remote_workspace
+    agent = workspace.remote_workspace_placement.remote_agent
+    _, token = RemoteAgentSession.issue!(remote_agent: agent)
+    operation = file_operation(workspace, "put_file", { "file" => file.ref, "stored_file_id" => file.id, "byte_size" => file.byte_size, "sha256" => file.sha256 })
+    other_operation = file_operation(workspace, "put_file", operation.spec)
+    headers = file_headers(operation, token)
+    route = "/api/remote-agent/workspaces/#{workspace.ref}/files"
+
+    get("#{route}/#{file.ref}", headers:)
+    expect(response).to have_http_status(:not_found)
+    https!
+    get "#{route}/#{file.ref}", headers: headers.except("X-Remote-File-Grant")
+    expect(response).to have_http_status(:not_found)
+    get "#{route}/#{file.ref}", headers: headers.merge("X-Remote-Operation-Id" => other_operation.operation_id)
+    expect(response).to have_http_status(:not_found)
+    get("#{route}/#{file.ref}0", headers:)
+    expect(response).to have_http_status(:not_found)
+    other_agent = agent.user.remote_agents.create!(name: "Other Agent", platform: agent.platform, architecture: agent.architecture,
+      public_key: Base64.strict_encode64(Ed25519::SigningKey.generate.verify_key.to_bytes), supported_executors: [ "native" ])
+    _, other_token = RemoteAgentSession.issue!(remote_agent: other_agent)
+    get "#{route}/#{file.ref}", headers: headers.merge("Authorization" => "Bearer #{other_token}")
+    expect(response).to have_http_status(:not_found)
+
+    get("#{route}/#{file.ref}", headers:)
+    expect(response).to have_http_status(:ok)
+    expect(response.body.b).to eq(bytes)
+
+    travel 16.minutes do
+      get("#{route}/#{file.ref}", headers:)
+      expect(response).to have_http_status(:not_found)
+    end
+
+    _, replacement = RemoteAgentSession.issue!(remote_agent: agent)
+    get("#{route}/#{file.ref}", headers:)
+    expect(response).to have_http_status(:unauthorized)
+    get "#{route}/#{file.ref}", headers: headers.merge("Authorization" => "Bearer #{replacement}")
+    expect(response).to have_http_status(:ok)
+  end
+
+  it "rejects incomplete or corrupt uploads and keeps one verified File and transcript event on replay" do
+    workspace = create_remote_workspace
+    _, token = RemoteAgentSession.issue!(remote_agent: workspace.remote_workspace_placement.remote_agent)
+    operation = file_operation(workspace, "promote_file", { "path" => "result.bin", "project_id" => @project.id })
+    bytes = "\x00\xffoutput".b
+    headers = file_headers(operation, token).merge("X-Byte-Size" => bytes.bytesize.to_s, "X-SHA256" => Digest::SHA256.hexdigest(bytes))
+    route = "/api/remote-agent/workspaces/#{workspace.ref}/file-upload"
+    https!
+
+    [ bytes.byteslice(1..), "x".b + bytes.byteslice(1..) ].each do |bad_body|
+      expect { post route, params: bad_body, headers: }.not_to change(StoredFile, :count)
+      expect(response).to have_http_status(:unprocessable_content)
+      expect(operation.reload.state).to eq("running")
+    end
+
+    expect { post route, params: bytes, headers: }.to change(@project.stored_files, :count).by(1)
+    expect(response).to have_http_status(:no_content)
+    expect { post route, params: bytes, headers: }.not_to change(StoredFile, :count)
+    expect(response).to have_http_status(:no_content)
+    file = @project.stored_files.sole
+    expect(file.original.download).to eq(bytes)
+    expect(operation.reload.result).to include("ref" => file.ref, "sha256" => file.sha256, "byte_size" => file.byte_size)
+    expect(workspace.workspace_events.where(kind: "file_promoted").sole.payload).to include("file" => file.ref, "path" => "result.bin")
   end
 
   it "rejects malformed hosted integrity acknowledgements without recording an import" do
@@ -175,6 +244,22 @@ RSpec.describe "Workspace file and transcript contracts", type: :request do
 
   private
 
+  def file_operation(workspace, kind, spec)
+    workspace.remote_workspace_operations.create!(operation_id: "WSOP-#{SecureRandom.hex(16)}", kind:, spec:, state: "running", spec_hash: Digest::SHA256.hexdigest(spec.to_json))
+  end
+
+  def file_headers(operation, token)
+    grant = RemoteWorkspaceFiles.offer(operation, operation.workspace.remote_workspace_placement.remote_agent).fetch("transfer_grant")
+    { "Authorization" => "Bearer #{token}", "Content-Type" => "application/octet-stream", "X-Remote-Operation-Id" => operation.operation_id, "X-Remote-File-Grant" => grant }
+  end
+
+  def acknowledge_import(workspace, size, sha)
+    operation = workspace.remote_workspace_operations.last
+    operation.update!(state: "running")
+    RemoteWorkspaceFiles.accept_control!(operation, workspace.remote_workspace_placement.remote_agent,
+      { "status" => "succeeded", "byte_size" => size.to_s, "sha256" => sha })
+  end
+
   def create_file(bytes)
     file = @project.stored_files.create!(filename: "input.bin", media_type: "application/octet-stream", byte_size: bytes.bytesize, sha256: Digest::SHA256.hexdigest(bytes))
     file.original.attach(io: StringIO.new(bytes), filename: file.filename, content_type: file.media_type)
@@ -183,7 +268,7 @@ RSpec.describe "Workspace file and transcript contracts", type: :request do
 
   def create_remote_workspace
     user = User.find_by!(username: "workspace-contract")
-    agent = user.remote_agents.create!(name: "Contract Agent", public_number: 1, public_key: Base64.strict_encode64(Ed25519::SigningKey.generate.verify_key.to_bytes), platform: "macos", architecture: "arm64", supported_executors: [ "native" ], capabilities: {})
+    agent = user.remote_agents.create!(name: "Contract Agent", public_number: 1, public_key: Base64.strict_encode64(Ed25519::SigningKey.generate.verify_key.to_bytes), platform: "macos", architecture: "arm64", supported_executors: [ "native" ], capabilities: { "https_workspace_files" => true })
     allow_any_instance_of(RemoteAgent).to receive(:online?).and_return(true)
     workspace = user.workspaces.create!(state: "ready", environment: "macos", architecture: "arm64", os_name: "macOS", os_version: "unknown", shell: "/bin/bash", workspace_root: "/workspace", last_activity_at: Time.current)
     workspace.create_remote_workspace_placement!(remote_agent: agent, executor: "native", operation_id: "WSOP-test", spec_hash: "a" * 64, spec: { "ready" => true }, state: "ready")

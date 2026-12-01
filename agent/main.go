@@ -1,8 +1,6 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto"
 	"crypto/ed25519"
@@ -239,13 +237,21 @@ func (s Store) destroy(ref string) error {
 	if !validWorkspaceRef(ref) {
 		return errors.New("invalid Workspace ref")
 	}
-	dir := s.workspaceDir(ref)
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
+	state, err := os.OpenRoot(s.Dir)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	return os.RemoveAll(dir)
+	defer state.Close()
+	workspaces, err := openVerifiedRoot(state, "workspaces")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	defer workspaces.Close()
+	return workspaces.RemoveAll(ref)
 }
 
 func validWorkspaceRef(ref string) bool {
@@ -261,27 +267,18 @@ func validWorkspaceRef(ref string) bool {
 }
 
 type Client struct {
-	Base    string
-	HTTP    *http.Client
-	Token   string
-	Session string
-	updates *agentUpdater
+	Base      string
+	HTTP      *http.Client
+	Token     string
+	Session   string
+	sessionMu sync.RWMutex
+	updates   *agentUpdater
 }
 
-const fileTransferTimeout = 15 * time.Minute
-
-func (c *Client) fileTransferHTTP() *http.Client {
-	if c.HTTP == nil {
-		copy := *http.DefaultClient
-		copy.Timeout = fileTransferTimeout
-		return &copy
-	}
-	if c.HTTP.Timeout >= fileTransferTimeout {
-		return c.HTTP
-	}
-	copy := *c.HTTP
-	copy.Timeout = fileTransferTimeout
-	return &copy
+func (c *Client) session() string {
+	c.sessionMu.RLock()
+	defer c.sessionMu.RUnlock()
+	return c.Session
 }
 
 func (c *Client) post(ctx context.Context, path string, body any, auth bool, out any) error {
@@ -295,7 +292,7 @@ func (c *Client) post(ctx context.Context, path string, body any, auth bool, out
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if auth {
-		req.Header.Set("Authorization", "Bearer "+c.Session)
+		req.Header.Set("Authorization", "Bearer "+c.session())
 	}
 	return c.do(req, out)
 }
@@ -304,7 +301,7 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Session)
+	req.Header.Set("Authorization", "Bearer "+c.session())
 	return c.do(req, out)
 }
 func (c *Client) do(req *http.Request, out any) error {
@@ -323,36 +320,12 @@ func (c *Client) do(req *http.Request, out any) error {
 	return nil
 }
 
-func (c *Client) bytes(ctx context.Context, method, path string, body io.Reader, contentType string) ([]byte, http.Header, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.Base+path, body)
-	if err != nil {
-		return nil, nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.Session)
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	resp, err := c.fileTransferHTTP().Do(req)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer resp.Body.Close()
-	b, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		return nil, nil, readErr
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, resp.Header, fmt.Errorf("remote transfer failed with status %d", resp.StatusCode)
-	}
-	return b, resp.Header, nil
-}
-
 func (c *Client) workspaceCredentials(ctx context.Context, workspace, execution string) (map[string]any, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Base+"/api/remote-agent/workspaces/"+url.PathEscape(workspace)+"/credentials", nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Session)
+	req.Header.Set("Authorization", "Bearer "+c.session())
 	if execution != "" {
 		req.Header.Set("X-Remote-Execution-Id", execution)
 	}
@@ -377,65 +350,6 @@ func (c *Client) workspaceCredentials(ctx context.Context, workspace, execution 
 	return result.Credentials, nil
 }
 
-func (c *Client) downloadFile(ctx context.Context, workspace, operation, file string) ([]byte, error) {
-	reqPath := "/api/remote-agent/workspaces/" + url.PathEscape(workspace) + "/files/" + url.PathEscape(file)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Base+reqPath, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.Session)
-	req.Header.Set("X-Remote-Operation-Id", operation)
-	resp, err := c.fileTransferHTTP().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, errors.New("remote file download failed")
-	}
-	return io.ReadAll(resp.Body)
-}
-
-func (c *Client) uploadFile(ctx context.Context, workspace, operation string, body []byte) (map[string]string, error) {
-	path := "/api/remote-agent/workspaces/" + url.PathEscape(workspace) + "/file-upload"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Base+path, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.Session)
-	req.Header.Set("X-Remote-Operation-Id", operation)
-	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("X-Byte-Size", strconv.Itoa(len(body)))
-	digest := sha256.Sum256(body)
-	req.Header.Set("X-SHA256", fmt.Sprintf("%x", digest))
-	resp, err := c.fileTransferHTTP().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, errors.New("remote file upload failed")
-	}
-	var acknowledgement struct {
-		Ref       string `json:"ref"`
-		Filename  string `json:"filename"`
-		MediaType string `json:"media_type"`
-		ByteSize  int64  `json:"byte_size"`
-		SHA256    string `json:"sha256"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&acknowledgement); err != nil {
-		return nil, fmt.Errorf("decode remote file upload acknowledgement: %w", err)
-	}
-	if acknowledgement.Ref == "" || acknowledgement.Filename == "" || acknowledgement.MediaType == "" || acknowledgement.ByteSize != int64(len(body)) || acknowledgement.SHA256 != fmt.Sprintf("%x", digest) {
-		return nil, errors.New("remote file upload returned an incomplete acknowledgement")
-	}
-	return map[string]string{
-		"ref": acknowledgement.Ref, "filename": acknowledgement.Filename,
-		"media_type": acknowledgement.MediaType, "byte_size": strconv.FormatInt(acknowledgement.ByteSize, 10),
-		"sha256": acknowledgement.SHA256,
-	}, nil
-}
-
 type Advertisement struct {
 	Name               string         `json:"name"`
 	Platform           string         `json:"platform"`
@@ -445,7 +359,7 @@ type Advertisement struct {
 }
 
 func advertise(name string) Advertisement {
-	return Advertisement{Name: name, Platform: runtime.GOOS, Architecture: runtime.GOARCH, SupportedExecutors: []string{"native"}, Capabilities: map[string]any{"process_control": processControlCapability, "pty": ptySupported, "execution_status_poll": true, "isolation": "none", "hardware_access": "host"}}
+	return Advertisement{Name: name, Platform: runtime.GOOS, Architecture: runtime.GOARCH, SupportedExecutors: []string{"native"}, Capabilities: map[string]any{"process_control": processControlCapability, "pty": ptySupported, "execution_status_poll": true, "https_workspace_files": true, "isolation": "none", "hardware_access": "host"}}
 }
 
 func enroll(ctx context.Context, c *Client, store Store, name, token string) error {
@@ -508,7 +422,9 @@ func authenticate(ctx context.Context, c *Client, id *Identity) (int, error) {
 	if result.SessionToken == "" {
 		return 0, errors.New("authentication response omitted session token")
 	}
+	c.sessionMu.Lock()
 	c.Session = result.SessionToken
+	c.sessionMu.Unlock()
 	if result.Heartbeat < 1 {
 		result.Heartbeat = 30
 	}
@@ -516,13 +432,14 @@ func authenticate(ctx context.Context, c *Client, id *Identity) (int, error) {
 }
 
 type Operation struct {
-	Type        string         `json:"type"`
-	Workspace   string         `json:"workspace"`
-	OperationID string         `json:"operation_id"`
-	Executor    string         `json:"executor"`
-	SpecHash    string         `json:"spec_hash"`
-	Spec        map[string]any `json:"spec"`
-	Execution   string         `json:"execution"`
+	Type          string         `json:"type"`
+	Workspace     string         `json:"workspace"`
+	OperationID   string         `json:"operation_id"`
+	Executor      string         `json:"executor"`
+	SpecHash      string         `json:"spec_hash"`
+	Spec          map[string]any `json:"spec"`
+	Execution     string         `json:"execution"`
+	TransferGrant string         `json:"transfer_grant"`
 }
 
 func failureFields(code, stage string, err error) map[string]string {
@@ -874,215 +791,34 @@ func executionReport(e *LocalExecution) map[string]string {
 	return result
 }
 
-func workspacePath(s Store, ref, value string) (string, error) {
-	w, err := s.loadWorkspace(ref)
-	if err != nil {
-		return "", err
-	}
-	root, err := filepath.Abs(filepath.Join(w.Root, "root"))
-	if err != nil {
-		return "", err
-	}
-	clean := filepath.Clean(filepath.Join(root, strings.TrimPrefix(value, "/workspace/")))
-	if clean != root && !strings.HasPrefix(clean, root+string(filepath.Separator)) {
-		return "", errors.New("path escapes Workspace root")
-	}
-	for current := clean; current != root; current = filepath.Dir(current) {
-		if info, statErr := os.Lstat(current); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-			return "", errors.New("path traverses symlink")
-		}
-	}
-	return clean, nil
-}
-
-func remoteFileOperation(ctx context.Context, c *Client, s Store, op Operation) (string, map[string]string, error) {
-	if op.Type == "input_execution" {
-		execution := stringValue(op.Spec["execution"])
-		e, ok := localExecution(Operation{Execution: execution})
-		if !ok {
-			if b, err := os.ReadFile(filepath.Join(s.executionDir(execution), "metadata.json")); err == nil {
-				var saved LocalExecution
-				if json.Unmarshal(b, &saved) == nil {
-					e = &saved
-					ok = true
-				}
+func remoteInputOperation(s Store, op Operation) (string, map[string]string, error) {
+	execution := stringValue(op.Spec["execution"])
+	e, ok := localExecution(Operation{Execution: execution})
+	if !ok {
+		if b, err := os.ReadFile(filepath.Join(s.executionDir(execution), "metadata.json")); err == nil {
+			var saved LocalExecution
+			if json.Unmarshal(b, &saved) == nil {
+				e = &saved
+				ok = true
 			}
 		}
-		if !ok {
-			return "failed", nil, errors.New("execution is not known locally")
-		}
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		if e.State != "running" || e.input == nil {
-			return "failed", nil, errors.New("execution does not accept input")
-		}
-		data := stringValue(op.Spec["data"])
-		if len(data) > 65536 {
-			return "failed", nil, errors.New("input exceeds 64 KiB")
-		}
-		if _, err := e.input.Write([]byte(data)); err != nil {
-			return "failed", nil, err
-		}
-		return "succeeded", map[string]string{"execution": execution, "bytes_written": strconv.Itoa(len(data))}, nil
 	}
-	path, err := workspacePath(s, op.Workspace, stringValue(op.Spec["path"]))
-	if err != nil {
+	if !ok {
+		return "failed", nil, errors.New("execution is not known locally")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.State != "running" || e.input == nil {
+		return "failed", nil, errors.New("execution does not accept input")
+	}
+	data := stringValue(op.Spec["data"])
+	if len(data) > 65536 {
+		return "failed", nil, errors.New("input exceeds 64 KiB")
+	}
+	if _, err := e.input.Write([]byte(data)); err != nil {
 		return "failed", nil, err
 	}
-	switch op.Type {
-	case "put_file":
-		file, _ := op.Spec["file"].(string)
-		bytes, err := c.downloadFile(ctx, op.Workspace, op.OperationID, file)
-		if err != nil {
-			return "failed", nil, err
-		}
-		if int64(len(bytes)) != int64(numberValue(op.Spec["byte_size"])) || stringValue(op.Spec["sha256"]) != fmt.Sprintf("%x", sha256.Sum256(bytes)) {
-			return "failed", nil, errors.New("file integrity check failed")
-		}
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return "failed", nil, err
-		}
-		if existing, readErr := os.ReadFile(path); readErr == nil {
-			if stringValue(op.Spec["sha256"]) == fmt.Sprintf("%x", sha256.Sum256(existing)) && len(existing) == len(bytes) {
-				return "succeeded", map[string]string{"byte_size": strconv.Itoa(len(bytes)), "sha256": fmt.Sprintf("%x", sha256.Sum256(bytes))}, nil
-			}
-			if boolValue(op.Spec["overwrite"]) {
-				tmp, err := os.CreateTemp(filepath.Dir(path), ".later-bender-transfer-")
-				if err != nil {
-					return "failed", nil, err
-				}
-				tmpName := tmp.Name()
-				defer os.Remove(tmpName)
-				if _, err = tmp.Write(bytes); err == nil {
-					err = tmp.Chmod(0600)
-				}
-				if closeErr := tmp.Close(); err == nil {
-					err = closeErr
-				}
-				if err == nil {
-					err = os.Rename(tmpName, path)
-				}
-				if err != nil {
-					return "failed", nil, err
-				}
-				return "succeeded", map[string]string{"byte_size": strconv.Itoa(len(bytes)), "sha256": fmt.Sprintf("%x", sha256.Sum256(bytes))}, nil
-			}
-			return "failed", nil, errors.New("path already exists")
-		}
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if err != nil {
-			return "failed", nil, err
-		}
-		_, writeErr := f.Write(bytes)
-		closeErr := f.Close()
-		if writeErr != nil {
-			return "failed", nil, writeErr
-		}
-		if closeErr != nil {
-			return "failed", nil, closeErr
-		}
-		return "succeeded", map[string]string{"byte_size": strconv.Itoa(len(bytes)), "sha256": fmt.Sprintf("%x", sha256.Sum256(bytes))}, nil
-	case "read_file":
-		info, err := os.Stat(path)
-		if err != nil {
-			return "failed", nil, err
-		}
-		format, _ := op.Spec["format"].(string)
-		if format == "" {
-			format = "auto"
-		}
-		if format != "auto" && format != "text" && format != "base64" {
-			return "failed", map[string]string{"code": "invalid_format"}, errors.New("invalid file format")
-		}
-		if locator, ok := op.Spec["locator"].(map[string]any); ok {
-			start, end := numberValue(locator["start"])-1, numberValue(locator["end"])
-			if start < 0 || end <= start {
-				return "failed", map[string]string{"code": "invalid_range"}, errors.New("invalid line range")
-			}
-			f, openErr := os.Open(path)
-			if openErr != nil {
-				return "failed", nil, openErr
-			}
-			defer f.Close()
-			var selected []byte
-			line := 0
-			scanner := bufio.NewScanner(f)
-			scanner.Buffer(make([]byte, 1024), 16*1024+1)
-			for scanner.Scan() {
-				if line >= start && line < end {
-					selected = append(selected, scanner.Bytes()...)
-					selected = append(selected, '\n')
-					if len(selected) > 16*1024 {
-						return "failed", map[string]string{"code": "file_too_large"}, errors.New("line range exceeds read limit")
-					}
-				}
-				line++
-			}
-			if err := scanner.Err(); err != nil {
-				return "failed", map[string]string{"code": "file_too_large"}, err
-			}
-			if start >= line || end > line {
-				return "failed", map[string]string{"code": "invalid_range"}, errors.New("invalid line range")
-			}
-			if !utf8.Valid(selected) || bytesContainsNul(selected) {
-				return "failed", map[string]string{"code": "not_text"}, errors.New("file is not text")
-			}
-			extra := map[string]string{"format": "text", "content": string(selected), "data": string(selected), "media_type": "text/plain", "chunk_byte_size": strconv.Itoa(len(selected)), "total_byte_size": strconv.FormatInt(info.Size(), 10), "stream_complete": "true", "range_json": fmt.Sprintf(`{"kind":"lines","start":%d,"end":%d,"complete":true}`, start+1, end)}
-			return "succeeded", extra, nil
-		}
-		offset := int64(numberValue(op.Spec["cursor"]))
-		if offset < 0 || offset > info.Size() {
-			return "failed", map[string]string{"code": "invalid_cursor"}, errors.New("invalid file cursor")
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			return "failed", nil, err
-		}
-		defer f.Close()
-		if _, err = f.Seek(offset, io.SeekStart); err != nil {
-			return "failed", nil, err
-		}
-		bytes := make([]byte, 16*1024)
-		n, err := f.Read(bytes)
-		if err != nil && err != io.EOF {
-			return "failed", nil, err
-		}
-		bytes = bytes[:n]
-		text := utf8.Valid(bytes) && !bytesContainsNul(bytes)
-		if format == "text" && !text {
-			return "failed", map[string]string{"code": "not_text"}, errors.New("file is not text")
-		}
-		outputFormat := "base64"
-		data := base64.StdEncoding.EncodeToString(bytes)
-		if format == "text" || (format == "auto" && text) {
-			outputFormat = "text"
-			data = string(bytes)
-		}
-		next := ""
-		if offset+int64(n) < info.Size() {
-			next = strconv.FormatInt(offset+int64(n), 10)
-		}
-		extra := map[string]string{"format": outputFormat, "data": data, "media_type": "application/octet-stream", "chunk_byte_size": strconv.Itoa(n), "total_byte_size": strconv.FormatInt(info.Size(), 10), "stream_complete": strconv.FormatBool(next == "")}
-		if outputFormat == "text" {
-			extra["media_type"] = "text/plain"
-		}
-		if next != "" {
-			extra["next_cursor"] = next
-		}
-		return "succeeded", extra, nil
-	case "promote_file":
-		bytes, err := os.ReadFile(path)
-		if err != nil {
-			return "failed", nil, err
-		}
-		acknowledgement, err := c.uploadFile(ctx, op.Workspace, op.OperationID, bytes)
-		if err != nil {
-			return "failed", nil, err
-		}
-		return "succeeded", acknowledgement, nil
-	default:
-		return "failed", nil, errors.New("unknown remote file operation")
-	}
+	return "succeeded", map[string]string{"execution": execution, "bytes_written": strconv.Itoa(len(data))}, nil
 }
 
 func numberValue(value any) int {
@@ -1103,15 +839,6 @@ func boolValue(value any) bool {
 	v, ok := value.(bool)
 	return ok && v
 }
-func bytesContainsNul(value []byte) bool {
-	for _, b := range value {
-		if b == 0 {
-			return true
-		}
-	}
-	return false
-}
-
 func nativeArgValue(value, root string, externalRoot bool) string {
 	if externalRoot {
 		return value
@@ -1252,6 +979,8 @@ type operationJob struct {
 	done        bool
 	payload     map[string]any
 	completedAt time.Time
+	cancel      context.CancelFunc
+	released    chan struct{}
 }
 
 // operationDispatcher outlives individual WebSocket connections. A connection
@@ -1287,14 +1016,37 @@ func (d *operationDispatcher) worker() {
 		case <-d.ctx.Done():
 			return
 		case op := <-d.queue:
+			d.mu.Lock()
+			job := d.jobs[op.OperationID]
+			if job == nil {
+				d.mu.Unlock()
+				continue
+			}
+			ctx := d.ctx
+			if isWorkspaceFileOperation(op.Type) {
+				ctx, job.cancel = context.WithCancel(ctx)
+				job.released = make(chan struct{})
+			}
+			d.mu.Unlock()
+			if op.Type == "destroy_workspace" {
+				// Close rooted handles before destroying the directory. Windows
+				// cannot remove a directory held open by a transfer.
+				for _, done := range d.cancelWorkspaceTransfers(op.Workspace, true) {
+					<-done
+				}
+			}
 			var payload map[string]any
 			if d.execute != nil {
 				payload = d.execute(op)
 			} else {
-				payload = operationResultPayload(d.ctx, d.client, d.store, op)
+				payload = operationResultPayload(ctx, d.client, d.store, op)
+			}
+			if job.cancel != nil {
+				job.cancel()
+				close(job.released)
 			}
 			d.mu.Lock()
-			if job := d.jobs[op.OperationID]; job != nil {
+			if d.jobs[op.OperationID] == job {
 				job.payload = payload
 				job.done = true
 				job.completedAt = time.Now()
@@ -1306,6 +1058,25 @@ func (d *operationDispatcher) worker() {
 			}
 		}
 	}
+}
+
+func (d *operationDispatcher) cancelWorkspaceTransfers(workspace string, discard bool) []chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var released []chan struct{}
+	for id, job := range d.jobs {
+		if job.op.Workspace != workspace || !isWorkspaceFileOperation(job.op.Type) {
+			continue
+		}
+		if discard || job.cancel == nil {
+			delete(d.jobs, id)
+		}
+		if job.cancel != nil {
+			job.cancel()
+			released = append(released, job.released)
+		}
+	}
+	return released
 }
 
 func operationResultPayload(ctx context.Context, client *Client, store Store, op Operation) map[string]any {
@@ -1371,6 +1142,11 @@ func (d *operationDispatcher) submit(op Operation) error {
 	job := &operationJob{op: op}
 	d.jobs[op.OperationID] = job
 	d.mu.Unlock()
+	if op.Type == "destroy_workspace" {
+		// Cancel in-flight transfers even if all workers are busy and destroy
+		// cannot start immediately. The destroy worker waits for handles.
+		d.cancelWorkspaceTransfers(op.Workspace, false)
+	}
 	select {
 	case d.queue <- op:
 		return nil
@@ -1498,7 +1274,7 @@ func run(ctx context.Context, c *Client, store Store, id *Identity) error {
 
 func runWSS(ctx context.Context, c *Client, store Store, id *Identity, dispatcher *operationDispatcher) (returnErr error) {
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
-	header := http.Header{"Authorization": []string{"Bearer " + c.Session}}
+	header := http.Header{"Authorization": []string{"Bearer " + c.session()}}
 	c.updates.advertise(header)
 	conn, response, err := dialer.DialContext(ctx, websocketURL(c.Base), header)
 	diagnostics := newWSSDiagnostics(id, response)
@@ -1665,8 +1441,14 @@ func runWSS(ctx context.Context, c *Client, store Store, id *Identity, dispatche
 
 func handleOperationWithResult(ctx context.Context, c *Client, s Store, op Operation, result func(string, map[string]string) error) error {
 	switch op.Type {
-	case "put_file", "read_file", "promote_file", "input_execution":
-		status, extra, err := remoteFileOperation(ctx, c, s, op)
+	case "put_file", "read_file", "promote_file":
+		extra, err := remoteFileOperation(ctx, c, s, op)
+		if err != nil {
+			return result("failed", map[string]string{"code": err.Error()})
+		}
+		return result("succeeded", extra)
+	case "input_execution":
+		status, extra, err := remoteInputOperation(s, op)
 		if err != nil {
 			if extra == nil {
 				extra = map[string]string{}
@@ -1755,15 +1537,9 @@ func handleOperation(ctx context.Context, c *Client, s Store, op Operation) erro
 	log.Printf("handling %s for %s", op.Type, op.Workspace)
 	switch op.Type {
 	case "put_file", "read_file", "promote_file", "input_execution":
-		status, extra, err := remoteFileOperation(ctx, c, s, op)
-		if err != nil {
-			if extra == nil {
-				extra = map[string]string{}
-			}
-			extra["message"] = err.Error()
-			return c.result(ctx, op, "failed", extra)
-		}
-		return c.result(ctx, op, status, extra)
+		return handleOperationWithResult(ctx, c, s, op, func(status string, extra map[string]string) error {
+			return c.result(ctx, op, status, extra)
+		})
 	case "prepare_workspace":
 		w, err := s.prepare(op.Workspace, op.Executor, op.OperationID, op.SpecHash, op.Spec)
 		if err != nil {

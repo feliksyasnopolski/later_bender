@@ -776,21 +776,33 @@ paths:
       - Remote_agent_protocol
       responses:
         '200':
-          description: successful
+          description: canonical File bytes
           content:
-            application/json:
+            application/octet-stream:
               schema:
-                type: object
-                additionalProperties: true
+                type: string
+                format: binary
         '401':
           description: authentication required
           content:
             application/json:
               schema:
                 "$ref": "#/components/schemas/Error"
+        '404':
+          description: transfer not authorized or no longer active
       security:
       - bearerAuth: []
-      parameters: []
+      parameters:
+      - name: X-Remote-Operation-Id
+        in: header
+        required: true
+        schema:
+          type: string
+      - name: X-Remote-File-Grant
+        in: header
+        required: true
+        schema:
+          type: string
     parameters:
     - name: workspace_ref
       in: path
@@ -808,13 +820,6 @@ paths:
       tags:
       - Remote_agent_protocol
       responses:
-        '200':
-          description: successful
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
         '401':
           description: authentication required
           content:
@@ -827,16 +832,88 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/Error"
+        '404':
+          description: transfer not authorized or no longer active
+        '204':
+          description: transfer verified and recorded
       security:
       - bearerAuth: []
-      parameters: []
+      parameters:
+      - name: X-Remote-Operation-Id
+        in: header
+        required: true
+        schema:
+          type: string
+      - name: X-Remote-File-Grant
+        in: header
+        required: true
+        schema:
+          type: string
+      - name: X-Byte-Size
+        in: header
+        required: true
+        schema:
+          type: string
+      - name: X-SHA256
+        in: header
+        required: true
+        schema:
+          type: string
       requestBody:
         required: true
         content:
-          application/json:
+          application/octet-stream:
             schema:
-              type: object
-              additionalProperties: true
+              type: string
+              format: binary
+    parameters:
+    - name: workspace_ref
+      in: path
+      required: true
+      schema:
+        type: string
+  "/api/remote-agent/workspaces/{workspace_ref}/file-read":
+    post:
+      summary: api/remote_agent_protocol#workspace_file_read
+      tags:
+      - Remote_agent_protocol
+      responses:
+        '401':
+          description: authentication required
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Error"
+        '422':
+          description: validation failed
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/Error"
+        '404':
+          description: transfer not authorized or no longer active
+        '204':
+          description: transfer verified and recorded
+      security:
+      - bearerAuth: []
+      parameters:
+      - name: X-Remote-Operation-Id
+        in: header
+        required: true
+        schema:
+          type: string
+      - name: X-Remote-File-Grant
+        in: header
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
     parameters:
     - name: workspace_ref
       in: path

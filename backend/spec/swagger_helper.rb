@@ -118,6 +118,20 @@ RSpec.configure do |config|
         end
         operation[:requestBody] = { required: true, content: { "application/json" => { schema: request_schema.call(route_path, verb.downcase) } } } if %w[post patch put].include?(verb.downcase)
       end
+      if %w[workspace_file_download workspace_file_upload workspace_file_read].include?(route.defaults[:action])
+        binary = { "application/octet-stream" => { schema: { type: "string", format: "binary" } } }
+        headers = %w[X-Remote-Operation-Id X-Remote-File-Grant]
+        responses["404"] = { description: "transfer not authorized or no longer active" }
+        if verb == "GET"
+          responses["200"] = { description: "canonical File bytes", content: binary }
+        else
+          headers.concat(%w[X-Byte-Size X-SHA256]) if route.defaults[:action] == "workspace_file_upload"
+          responses.delete("200")
+          responses["204"] = { description: "transfer verified and recorded" }
+          operation[:requestBody] = { required: true, content: binary }
+        end
+        operation[:parameters] = headers.map { |name| { name:, in: "header", required: true, schema: { type: "string" } } }
+      end
       api_route_paths[route_path][verb.downcase] = operation
     end
 

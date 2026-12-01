@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -228,12 +228,10 @@ func TestAcceptedStartCanAdvanceToPollAfterLostAcknowledgement(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var calls atomic.Int32
-	started := make(chan struct{})
 	d := newOperationDispatcherWithExecutor(ctx, &Client{}, Store{}, func(op Operation) map[string]any {
 		if calls.Add(1) == 1 {
 			return map[string]any{"operation_id": op.OperationID, "status": "running"}
 		}
-		close(started)
 		return map[string]any{"operation_id": op.OperationID, "status": "exited"}
 	})
 	start := Operation{Type: "start_execution", Workspace: "WS-20", Execution: "WSE-20", OperationID: "WSOP-20", SpecHash: "hash"}
@@ -252,12 +250,17 @@ func TestAcceptedStartCanAdvanceToPollAfterLostAcknowledgement(t *testing.T) {
 	if err := d.submit(poll); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("status poll did not run after lost start acknowledgement")
+	timeout := time.After(time.Second)
+	got := d.completed()
+	for len(got) == 0 {
+		select {
+		case <-d.ready:
+			got = d.completed()
+		case <-timeout:
+			t.Fatal("status poll did not complete after lost start acknowledgement")
+		}
 	}
-	if got := d.completed(); len(got) != 1 || got[0].op.Type != "poll_execution" || got[0].payload["status"] != "exited" {
+	if len(got) != 1 || got[0].op.Type != "poll_execution" || got[0].payload["status"] != "exited" {
 		t.Fatalf("terminal poll result = %#v", got)
 	}
 	if got := calls.Load(); got != 2 {
@@ -265,20 +268,23 @@ func TestAcceptedStartCanAdvanceToPollAfterLostAcknowledgement(t *testing.T) {
 	}
 }
 
-func TestUploadFileReturnsCanonicalFileAcknowledgement(t *testing.T) {
+func TestWorkspaceFileUploadUsesScopedHTTPS(t *testing.T) {
 	var requested atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requested.Store(r.Header.Get("X-Remote-Operation-Id") == "WSOP-upload")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ref": "LB-F1", "filename": "artifact.bin", "media_type": "application/octet-stream", "byte_size": 3, "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested.Store(r.Header.Get("X-Remote-Operation-Id") == "WSOP-upload" &&
+			r.Header.Get("X-Remote-File-Grant") == "grant" && r.Header.Get("Authorization") == "Bearer session")
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer server.Close()
 	client := &Client{Base: server.URL, Session: "session", HTTP: server.Client()}
-	ack, err := client.uploadFile(context.Background(), "WS-1", "WSOP-upload", []byte("abc"))
+	op := Operation{Workspace: "WS-1", OperationID: "WSOP-upload", TransferGrant: "grant"}
+	err := client.sendWorkspaceFile(context.Background(), op, "file-upload", strings.NewReader("abc"), 3,
+		"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !requested.Load() || ack["ref"] != "LB-F1" || ack["byte_size"] != "3" {
-		t.Fatalf("upload acknowledgement = %#v, request operation ID applied=%v", ack, requested.Load())
+	if !requested.Load() {
+		t.Fatal("transfer authorization was not sent with the Agent session")
 	}
 }
 

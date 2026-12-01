@@ -584,6 +584,24 @@ func TestWorkspaceRefCannotEscapeState(t *testing.T) {
 	}
 }
 
+func TestWorkspaceDestroyDoesNotFollowSymlinkedStateDirectory(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	outside := t.TempDir()
+	protected := filepath.Join(outside, "WS-1")
+	if err := os.Mkdir(protected, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(store.Dir, "workspaces")); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	if err := store.destroy("WS-1"); err == nil {
+		t.Fatal("destroy accepted a symlinked Workspace state directory")
+	}
+	if _, err := os.Stat(protected); err != nil {
+		t.Fatalf("destroy crossed the Agent-owned state directory: %v", err)
+	}
+}
+
 func TestIdentityRoundTripAndRestrictiveMode(t *testing.T) {
 	_, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
