@@ -1239,14 +1239,16 @@ type rttHealth struct {
 }
 
 type operationOutcome struct {
-	op      Operation
-	payload map[string]any
+	op          Operation
+	payload     map[string]any
+	completedAt time.Time
 }
 
 type operationJob struct {
-	op      Operation
-	done    bool
-	payload map[string]any
+	op          Operation
+	done        bool
+	payload     map[string]any
+	completedAt time.Time
 }
 
 // operationDispatcher outlives individual WebSocket connections. A connection
@@ -1291,6 +1293,7 @@ func (d *operationDispatcher) worker() {
 			if job := d.jobs[op.OperationID]; job != nil {
 				job.payload = payload
 				job.done = true
+				job.completedAt = time.Now()
 			}
 			d.mu.Unlock()
 			select {
@@ -1386,7 +1389,7 @@ func (d *operationDispatcher) completed() []operationOutcome {
 	var outcomes []operationOutcome
 	for _, job := range d.jobs {
 		if job.done {
-			outcomes = append(outcomes, operationOutcome{op: job.op, payload: job.payload})
+			outcomes = append(outcomes, operationOutcome{op: job.op, payload: job.payload, completedAt: job.completedAt})
 		}
 	}
 	return outcomes
@@ -1441,16 +1444,14 @@ func run(ctx context.Context, c *Client, store Store, id *Identity) error {
 	dispatcher := newOperationDispatcher(ctx, c, store)
 	for {
 		if _, err := authenticate(ctx, c, id); err != nil {
-			log.Printf("authentication failed: %v; reconnecting", err)
+			log.Printf("remote_agent_wss event=authentication_failed agent=%q error_type=%T", id.Ref, err)
 			if err := waitBackoff(ctx, backoff); err != nil {
 				return err
 			}
 			backoff = minDuration(backoff*2, 30*time.Second)
 			continue
 		}
-		if err := runWSS(ctx, c, store, id, dispatcher); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("WSS disconnected: %v", err)
-		}
+		_ = runWSS(ctx, c, store, id, dispatcher)
 		if err := waitBackoff(ctx, backoff); err != nil {
 			return err
 		}
@@ -1461,21 +1462,28 @@ func run(ctx context.Context, c *Client, store Store, id *Identity) error {
 	}
 }
 
-func runWSS(ctx context.Context, c *Client, store Store, id *Identity, dispatcher *operationDispatcher) error {
+func runWSS(ctx context.Context, c *Client, store Store, id *Identity, dispatcher *operationDispatcher) (returnErr error) {
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	header := http.Header{"Authorization": []string{"Bearer " + c.Session}}
-	conn, _, err := dialer.DialContext(ctx, websocketURL(c.Base), header)
+	conn, response, err := dialer.DialContext(ctx, websocketURL(c.Base), header)
+	diagnostics := newWSSDiagnostics(id, response)
 	if err != nil {
+		diagnostics.log.Warn("dial_failed", "error_type", fmt.Sprintf("%T", err))
 		return err
 	}
+	openedAt := time.Now()
+	diagnostics.log.Info("connection_opened", "pid", os.Getpid(), "build", Version, "commit", Commit)
 	defer conn.Close()
 	connectionDone := make(chan struct{})
 	defer close(connectionDone)
-	writeMu := sync.Mutex{}
-	send := func(value any) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		return conn.WriteJSON(value)
+	// This loop is the only writer of application frames.
+	send := func(frame string, value any) error {
+		started := time.Now()
+		err := conn.WriteJSON(value)
+		if elapsed := time.Since(started); elapsed >= wssSlowThreshold {
+			diagnostics.log.Warn("slow_frame_send", "frame", frame, "duration_ms", elapsed.Milliseconds(), "sent", err == nil)
+		}
+		return err
 	}
 	readCh := make(chan wsMessage, 16)
 	errCh := make(chan error, 1)
@@ -1498,18 +1506,35 @@ func runWSS(ctx context.Context, c *Client, store Store, id *Identity, dispatche
 	heartbeat := time.NewTicker(wsHeartbeatInterval)
 	defer heartbeat.Stop()
 	lastPong := time.Now()
+	var lastMatchedPong time.Time
+	lastRTTMilliseconds := int64(-1)
 	lastPing := map[string]time.Time{}
-	sentResults := make(map[string]bool)
+	sentResults := make(map[string]sentWSSResult)
 	var health rttHealth
+	closeReason := "write_error"
+	defer func() {
+		code, abnormal := websocketClose(returnErr)
+		diagnostics.log.Info("connection_closed", "reason", closeReason, "error_type", fmt.Sprintf("%T", returnErr), "close_code", code, "abnormal_close", abnormal,
+			"duration_ms", time.Since(openedAt).Milliseconds(), "liveness_age_ms", wssAge(lastPong),
+			"matched_pong_age_ms", wssAge(lastMatchedPong), "last_rtt_ms", lastRTTMilliseconds,
+			"read_queue_depth", len(readCh), "operation_queue_depth", len(dispatcher.queue), "unacknowledged_sends", len(sentResults))
+	}()
 	sendCompleted := func() error {
-		for _, outcome := range dispatcher.completed() {
-			if sentResults[outcome.op.OperationID] {
+		completed := dispatcher.completed()
+		for _, outcome := range completed {
+			if _, ok := sentResults[outcome.op.OperationID]; ok {
 				continue
 			}
-			if err := send(outcome.payload); err != nil {
+			result := sentWSSResult{sentAt: time.Now(), op: outcome.op, status: wssResultStatus(outcome.payload["status"])}
+			diagnostics.executionEvent("result_sending", result.op, result.status, false,
+				"result_age_ms", wssAge(outcome.completedAt), "completed_backlog", len(completed))
+			err := send("result", outcome.payload)
+			diagnostics.executionEvent("result_sent", result.op, result.status, result.status != "running" || err != nil,
+				"sent", err == nil, "duration_ms", wssAge(result.sentAt), "result_age_ms", wssAge(outcome.completedAt), "completed_backlog", len(completed))
+			if err != nil {
 				return err
 			}
-			sentResults[outcome.op.OperationID] = true
+			sentResults[outcome.op.OperationID] = result
 		}
 		return nil
 	}
@@ -1519,8 +1544,10 @@ func runWSS(ctx context.Context, c *Client, store Store, id *Identity, dispatche
 	for {
 		select {
 		case <-ctx.Done():
+			closeReason = "context_done"
 			return ctx.Err()
 		case err := <-errCh:
+			closeReason = "read_error"
 			return err
 		case <-dispatcher.ready:
 			if err := sendCompleted(); err != nil {
@@ -1528,43 +1555,65 @@ func runWSS(ctx context.Context, c *Client, store Store, id *Identity, dispatche
 			}
 		case <-heartbeat.C:
 			if time.Since(lastPong) > wsHeartbeatInterval+wsHeartbeatDeadline {
+				closeReason = "heartbeat_deadline"
 				return errors.New("WSS heartbeat deadline exceeded")
 			}
 			pingID := fmt.Sprintf("%d", time.Now().UnixNano())
 			lastPing[pingID] = time.Now()
-			if err := send(map[string]string{"type": "ping", "id": pingID}); err != nil {
+			if err := send("ping", map[string]string{"type": "ping", "id": pingID}); err != nil {
 				return err
 			}
-			if err := send(map[string]any{"type": "heartbeat", "name": id.Name, "platform": runtime.GOOS, "architecture": runtime.GOARCH, "supported_executors": []string{"native"}, "capabilities": advertise(id.Name).Capabilities}); err != nil {
+			diagnostics.traceEvent("ping_sent", "duration_ms", wssAge(lastPing[pingID]))
+			if err := send("heartbeat", map[string]any{"type": "heartbeat", "name": id.Name, "platform": runtime.GOOS, "architecture": runtime.GOARCH, "supported_executors": []string{"native"}, "capabilities": advertise(id.Name).Capabilities}); err != nil {
 				return err
 			}
+			diagnostics.traceEvent("heartbeat_sent", "duration_ms", wssAge(lastPing[pingID]))
 		case message := <-readCh:
 			switch message.Type {
 			case "ready":
 			case "ping":
-				if err := send(map[string]string{"type": "pong", "id": message.ID}); err != nil {
+				started := time.Now()
+				if err := send("pong", map[string]string{"type": "pong", "id": message.ID}); err != nil {
 					return err
 				}
+				diagnostics.traceEvent("pong_sent", "duration_ms", wssAge(started))
 			case "ack":
+				if result, ok := sentResults[message.OperationID]; ok {
+					diagnostics.executionEvent("ack_received", result.op, result.status, result.status != "running",
+						"last_result_send_age_ms", wssAge(result.sentAt))
+				} else {
+					diagnostics.traceEvent("ack_without_tracked_send", "operation_id", wssOperationID.FindString(message.OperationID))
+				}
 				dispatcher.acknowledge(message.OperationID)
 				delete(sentResults, message.OperationID)
 			case "operation":
 				b, _ := json.Marshal(message.Operation)
 				var op Operation
 				if err := json.Unmarshal(b, &op); err != nil {
+					closeReason = "invalid_operation"
 					return err
 				}
 				delete(sentResults, op.OperationID)
-				if err := dispatcher.submit(op); err != nil {
-					log.Printf("WSS operation %s deferred: %v", op.OperationID, err)
+				err := dispatcher.submit(op)
+				if err != nil {
+					diagnostics.log.Warn("operation_deferred", "operation_id", wssOperationID.FindString(op.OperationID), "operation_queue_depth", len(dispatcher.queue))
 				}
+				diagnostics.executionEvent("operation_received", op, "", op.Type == "start_execution",
+					"accepted_by_dispatcher", err == nil, "operation_queue_depth", len(dispatcher.queue))
 			case "pong":
 				lastPong = time.Now()
 				if sent, ok := lastPing[message.ID]; ok {
 					delete(lastPing, message.ID)
-					if health.observe(time.Since(sent)) {
+					lastMatchedPong = lastPong
+					rtt := lastPong.Sub(sent)
+					lastRTTMilliseconds = rtt.Milliseconds()
+					diagnostics.traceEvent("pong_matched", "rtt_ms", lastRTTMilliseconds)
+					if health.observe(rtt) {
+						closeReason = "degraded_rtt"
 						return errors.New("sustained degraded WSS RTT")
 					}
+				} else {
+					diagnostics.traceEvent("pong_unmatched")
 				}
 			}
 		}
@@ -1572,7 +1621,6 @@ func runWSS(ctx context.Context, c *Client, store Store, id *Identity, dispatche
 }
 
 func handleOperationWithResult(ctx context.Context, c *Client, s Store, op Operation, result func(string, map[string]string) error) error {
-	log.Printf("handling %s for %s", op.Type, op.Workspace)
 	switch op.Type {
 	case "put_file", "read_file", "promote_file", "input_execution":
 		status, extra, err := remoteFileOperation(ctx, c, s, op)
