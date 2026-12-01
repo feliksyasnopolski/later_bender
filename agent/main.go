@@ -319,6 +319,7 @@ func defaultState() string {
 	return filepath.Join(d, "later-bender-agent")
 }
 func main() {
+	log.Printf("REMOTE_AGENT_SELF_UPDATE_SMOKE_CANARY: active version=%s commit=%s", Version, Commit)
 	if len(os.Args) < 2 {
 		log.Fatal("usage: later-bender-agent enroll|run|version|stage-update [flags]")
 	}
