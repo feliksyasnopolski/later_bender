@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -45,12 +46,15 @@ type v2Report struct {
 }
 
 type v2Entry struct {
-	Command v2Command  `json:"command"`
-	Reports []v2Report `json:"reports"`
-	Acked   int        `json:"acked_revision"`
+	Command     v2Command  `json:"command"`
+	ReceiptID   string     `json:"receipt_id,omitempty"`
+	SpawnIntent bool       `json:"spawn_intent,omitempty"`
+	Reports     []v2Report `json:"reports"`
+	Acked       int        `json:"acked_revision"`
 }
 
 type v2Journal struct {
+	id    string
 	root  string
 	lock  *os.File
 	disk  sync.Mutex
@@ -76,6 +80,14 @@ func openV2Journal(store Store) (*v2Journal, error) {
 		return nil, errors.New("v2 journal already in use")
 	}
 	j := &v2Journal{root: root, lock: lock, items: make(map[string]v2Entry), ready: make(chan struct{}, 1)}
+	if err := j.load(); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	if err := j.loadIdentity(); err != nil {
+		lock.Close()
+		return nil, err
+	}
 	if err := j.recover(); err != nil {
 		lock.Close()
 		return nil, err
@@ -83,7 +95,7 @@ func openV2Journal(store Store) (*v2Journal, error) {
 	return j, nil
 }
 
-func (j *v2Journal) recover() error {
+func (j *v2Journal) load() error {
 	files, err := os.ReadDir(j.root)
 	if err != nil {
 		return err
@@ -106,7 +118,44 @@ func (j *v2Journal) recover() error {
 			return errors.New("invalid v2 journal evidence")
 		}
 		j.items[ref] = entry
-		if !entry.terminal() {
+	}
+	return nil
+}
+
+func (j *v2Journal) loadIdentity() error {
+	const name = "journal-id"
+	data, err := os.ReadFile(filepath.Join(j.root, name))
+	if err == nil {
+		j.id = strings.TrimSuffix(string(data), "\n")
+		if !v2UUID.MatchString(j.id) {
+			return errors.New("invalid v2 journal identity")
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, entry := range j.items {
+		if entry.ReceiptID != "" {
+			return errors.New("v2 journal identity missing for existing claims")
+		}
+	}
+	// An empty or Stage 3 store may mint an identity. Rails will not transfer
+	// any command already offered to a different or unidentified journal.
+	j.id, err = v2NewID()
+	if err != nil {
+		return err
+	}
+	return j.write(name, func(file *os.File) error {
+		_, err := file.WriteString(j.id + "\n")
+		return err
+	})
+}
+
+func (j *v2Journal) recover() error {
+	for ref, entry := range j.items {
+		// Stage 3 claims have no separate spawn-intent marker.
+		if !entry.terminal() && (entry.ReceiptID == "" || entry.SpawnIntent) {
 			if err := j.append(ref, v2Report{Event: "unknown", Reason: "agent_restarted"}); err != nil {
 				return err
 			}
@@ -119,11 +168,18 @@ func (entry v2Entry) terminal() bool {
 	return len(entry.Reports) > 0 && entry.Reports[len(entry.Reports)-1].Event != "started"
 }
 
+func (entry v2Entry) waitingForGrant() bool {
+	return entry.ReceiptID != "" && !entry.SpawnIntent && len(entry.Reports) == 0
+}
+
 func (entry v2Entry) valid(ref string) bool {
 	if entry.Command.ExecutionID != ref || entry.Acked < 0 || entry.Acked > len(entry.Reports) || len(entry.Reports) > 2 {
 		return false
 	}
 	if _, err := entry.Command.argv(); err != nil {
+		return false
+	}
+	if entry.ReceiptID == "" && entry.SpawnIntent || entry.ReceiptID != "" && !v2UUID.MatchString(entry.ReceiptID) {
 		return false
 	}
 	for i, report := range entry.Reports {
@@ -133,7 +189,7 @@ func (entry v2Entry) valid(ref string) bool {
 		}
 		switch report.Event {
 		case "started":
-			if i != 0 || report.StartedAt == nil {
+			if i != 0 || report.StartedAt == nil || (entry.ReceiptID != "" && !entry.SpawnIntent) {
 				return false
 			}
 		case "finished":
@@ -141,7 +197,7 @@ func (entry v2Entry) valid(ref string) bool {
 				return false
 			}
 		case "unknown":
-			if i == 1 && entry.Reports[0].Event != "started" {
+			if (i == 1 && entry.Reports[0].Event != "started") || (entry.ReceiptID != "" && !entry.SpawnIntent) {
 				return false
 			}
 		case "not_started", "failed_to_start":
@@ -155,19 +211,57 @@ func (entry v2Entry) valid(ref string) bool {
 	return true
 }
 
-func (j *v2Journal) claim(cmd v2Command) (bool, error) {
+func (j *v2Journal) claim(cmd v2Command) error {
+	if _, err := cmd.argv(); err != nil {
+		return err
+	}
+	cmd.AdmitBefore = cmd.AdmitBefore.UTC()
 	j.disk.Lock()
 	defer j.disk.Unlock()
 	if existing, found := j.items[cmd.ExecutionID]; found {
 		if existing.Command != cmd {
-			return false, errors.New("v2 command identity conflict")
+			return errors.New("v2 command identity conflict")
 		}
-		return false, nil
+		log.Printf("remote_agent_v2 event=command_replayed execution=%s spawn_intent=%t", cmd.ExecutionID, existing.SpawnIntent)
+		return nil
 	}
 	if len(j.items) >= v2JournalLimit {
-		return false, errors.New("v2 journal capacity reached")
+		return errors.New("v2 journal capacity reached")
 	}
-	return true, j.save(v2Entry{Command: cmd})
+	receipt, err := v2NewID()
+	if err != nil {
+		return err
+	}
+	return j.save(v2Entry{Command: cmd, ReceiptID: receipt})
+}
+
+func (j *v2Journal) nextClaim(sent map[string]bool) (v2Entry, bool) {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	for ref, entry := range j.items {
+		if !sent[ref] && entry.waitingForGrant() {
+			return entry, true
+		}
+	}
+	return v2Entry{}, false
+}
+
+func (j *v2Journal) claimUnattempted(claim v2Entry) bool {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	entry := j.items[claim.Command.ExecutionID]
+	return entry.waitingForGrant() && entry.ReceiptID == claim.ReceiptID
+}
+
+func (j *v2Journal) beginSpawn(claim v2Entry) (bool, error) {
+	j.disk.Lock()
+	defer j.disk.Unlock()
+	entry := j.items[claim.Command.ExecutionID]
+	if !entry.waitingForGrant() || entry.ReceiptID != claim.ReceiptID {
+		return false, nil
+	}
+	entry.SpawnIntent = true
+	return true, j.save(entry)
 }
 
 func (j *v2Journal) append(ref string, report v2Report) error {
@@ -175,12 +269,11 @@ func (j *v2Journal) append(ref string, report v2Report) error {
 	defer j.disk.Unlock()
 	entry := j.items[ref]
 	report.ExecutionID, report.CommandID, report.PlacementID, report.SpecHash = ref, entry.Command.CommandID, entry.Command.PlacementID, entry.Command.SpecHash
-	var id [16]byte
-	if _, err := rand.Read(id[:]); err != nil {
+	id, err := v2NewID()
+	if err != nil {
 		return err
 	}
-	id[6], id[8] = id[6]&0x0f|0x40, id[8]&0x3f|0x80
-	report.ReportID = fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+	report.ReportID = id
 	report.Revision = len(entry.Reports) + 1
 	entry.Reports = append(append([]v2Report(nil), entry.Reports...), report)
 	return j.save(entry)
@@ -227,25 +320,7 @@ func (j *v2Journal) save(entry v2Entry) error {
 	if !entry.valid(ref) {
 		return errors.New("invalid v2 journal transition")
 	}
-	file, err := os.CreateTemp(j.root, ".entry-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	err = json.NewEncoder(file).Encode(entry)
-	if err == nil {
-		err = file.Sync()
-	}
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if err := os.Rename(file.Name(), filepath.Join(j.root, ref+".json")); err != nil {
-		return err
-	}
-	if err := v2SyncDir(j.root); err != nil {
+	if err := j.write(ref+".json", func(file *os.File) error { return json.NewEncoder(file).Encode(entry) }); err != nil {
 		return err
 	}
 	j.mu.Lock()
@@ -256,6 +331,37 @@ func (j *v2Journal) save(entry v2Entry) error {
 	default:
 	}
 	return nil
+}
+
+func v2NewID() (string, error) {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return "", err
+	}
+	id[6], id[8] = id[6]&0x0f|0x40, id[8]&0x3f|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:]), nil
+}
+
+func (j *v2Journal) write(name string, encode func(*os.File) error) error {
+	file, err := os.CreateTemp(j.root, ".entry-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	err = encode(file)
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(file.Name(), filepath.Join(j.root, name)); err != nil {
+		return err
+	}
+	return v2SyncDir(j.root)
 }
 
 func v2SyncDir(path string) error {

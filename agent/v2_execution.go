@@ -12,15 +12,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
 const v2OutputLimit = 1024 * 1024
 
 type v2Offer struct {
-	command  v2Command
+	claim    v2Entry
 	socket   context.Context
 	deadline time.Time
+	expired  bool
 }
 
 type v2Stream struct {
@@ -80,34 +82,40 @@ func (command v2Command) argv() ([]string, error) {
 }
 
 func (j *v2Journal) execute(ctx context.Context, offer v2Offer) error {
-	command := offer.command
+	if !j.claimUnattempted(offer.claim) || ctx.Err() != nil || offer.socket.Err() != nil {
+		return nil
+	}
+	command := offer.claim.Command
+	ref := command.ExecutionID
+	if offer.expired || !time.Now().Before(offer.deadline) {
+		return j.append(ref, v2Report{Event: "not_started", Reason: "lease_expired"})
+	}
 	argv, err := command.argv()
 	if err != nil {
 		return err
 	}
-	claimed, err := j.claim(command)
-	if err != nil || !claimed {
-		return err
-	}
-	ref := command.ExecutionID
 	workspace := filepath.Join(j.root, "workspaces", command.PlacementID)
 	if err := os.MkdirAll(workspace, 0700); err != nil {
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "capture_open_failed"})
 	}
-	stdout, err := os.OpenFile(filepath.Join(j.root, ref+".stdout"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	// An interrupted preflight can leave empty files. Only a claim with no
+	// spawn intent can reach this point; previously observed bytes stay intact.
+	const captureFlags = os.O_CREATE | os.O_TRUNC | os.O_WRONLY | syscall.O_NOFOLLOW
+	stdout, err := os.OpenFile(filepath.Join(j.root, ref+".stdout"), captureFlags, 0600)
 	if err != nil {
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "capture_open_failed"})
 	}
 	defer stdout.Close()
-	stderr, err := os.OpenFile(filepath.Join(j.root, ref+".stderr"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	stderr, err := os.OpenFile(filepath.Join(j.root, ref+".stderr"), captureFlags, 0600)
 	if err != nil {
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "capture_open_failed"})
 	}
 	defer stderr.Close()
 
-	// Check the connection and the conservative server deadline again after the
-	// durable claim and preflight, immediately before the unavoidable OS race.
-	if offer.socket.Err() != nil || ctx.Err() != nil || !time.Now().Before(offer.deadline) {
+	if offer.socket.Err() != nil || ctx.Err() != nil {
+		return nil // No spawn intent yet; a fresh generation can reauthorize it.
+	}
+	if !time.Now().Before(offer.deadline) {
 		return j.append(ref, v2Report{Event: "not_started", Reason: "lease_expired"})
 	}
 	processCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -119,6 +127,18 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer) error {
 	cmd.Cancel = func() error { return terminateProcess(cmd.Process.Pid, true) }
 	out, errout := &v2Capture{file: stdout}, &v2Capture{file: stderr}
 	cmd.Stdout, cmd.Stderr = out, errout
+	attempt, err := j.beginSpawn(offer.claim)
+	if err != nil || !attempt {
+		return err
+	}
+	// After this durable boundary a crash is ambiguous. Recheck authority
+	// after fsync, as close to the OS call as possible.
+	if offer.socket.Err() != nil || ctx.Err() != nil {
+		return j.append(ref, v2Report{Event: "not_started", Reason: "authority_lost"})
+	}
+	if !time.Now().Before(offer.deadline) {
+		return j.append(ref, v2Report{Event: "not_started", Reason: "lease_expired"})
+	}
 	if _, err := startNativeCommand(cmd, false); err != nil {
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "spawn_failed"})
 	}

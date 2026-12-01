@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_01_090000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_01_100000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -267,6 +267,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_090000) do
     t.string "token_digest", null: false
     t.datetime "updated_at", null: false
     t.datetime "v2_connected_at"
+    t.uuid "v2_journal_id"
     t.index ["remote_agent_id", "disconnected_at"], name: "idx_on_remote_agent_id_disconnected_at_1cc0276ba4"
     t.index ["remote_agent_id"], name: "index_remote_agent_sessions_on_remote_agent_id"
     t.index ["token_digest"], name: "index_remote_agent_sessions_on_token_digest", unique: true
@@ -503,6 +504,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_090000) do
     t.datetime "remote_next_poll_at"
     t.datetime "v2_admit_before"
     t.datetime "v2_offered_at"
+    t.uuid "v2_journal_id"
+    t.uuid "v2_claim_receipt_id"
+    t.boolean "v2_claim_conflict", default: false, null: false
     t.index ["cancel_operation_id"], name: "index_workspace_executions_on_cancel_operation_id", unique: true
     t.index ["ref"], name: "index_workspace_executions_on_ref", unique: true
     t.index ["remote_operation_id"], name: "index_workspace_executions_on_remote_operation_id", unique: true

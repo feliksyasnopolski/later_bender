@@ -8,16 +8,22 @@ RSpec.describe RemoteAgentV2 do
     described_class.provision!(agent)
   end
   let(:execution) { described_class.submit!(placement, argv: [ "/bin/true" ]) }
+  let(:journal) { SecureRandom.uuid }
 
   def create_agent(user)
     user.remote_agents.create!(name: "Pilot", platform: "linux", architecture: "amd64", supported_executors: [ "native" ],
       public_key: Base64.strict_encode64(Ed25519::SigningKey.generate.verify_key.to_bytes))
   end
 
-  def attach(agent)
+  def attach(agent, journal_id: nil)
     session, = RemoteAgentSession.issue!(remote_agent: agent)
-    described_class.attach!(session)
+    described_class.attach!(session, journal_id:)
     session
+  end
+
+  def claim(command)
+    command.slice("generation", "execution_id", "command_id", "placement_id", "spec_hash")
+      .merge("type" => "command_receipt", "receipt_id" => SecureRandom.uuid)
   end
 
   def started(execution, session)
@@ -60,6 +66,7 @@ RSpec.describe RemoteAgentV2 do
 
     unknown = claim.except("started_at").merge("event" => "unknown", "reason" => "agent_restarted", "revision" => 2, "report_id" => SecureRandom.uuid)
     expect(described_class.ingest(session, unknown)).to include("type" => "report_ack", "revision" => 2)
+    expect(described_class.projection(execution)).to include(state: "unknown", observation: "unknown", admission: "started")
     expect { described_class.ingest(session, claim.merge("revision" => 3, "report_id" => SecureRandom.uuid)) }.to raise_error(RemoteAgentV2::Invalid)
     expect(execution.remote_execution_reports.count).to eq(2)
     expect(execution.workspace.workspace_events.order(:sequence).map { |event| event.payload.fetch("state") }).to eq(%w[queued running unknown])
@@ -108,5 +115,75 @@ RSpec.describe RemoteAgentV2 do
     expect { described_class.ingest(session, started(execution, session)) }.to raise_error(ActiveRecord::RecordInvalid)
     expect(execution.reload.state).to eq("queued")
     expect(execution.remote_execution_reports).to be_empty
+  end
+
+  it "reoffers within the original lease only to the same journal and does not infer a spawn from a claim" do
+    execution
+    original = attach(agent, journal_id: journal)
+    offer = described_class.commands(original).sole
+    expect(described_class.commands(original, sent: [ execution.ref ])).to be_empty
+    expect { described_class.ingest(original, started(execution, original)) }.to raise_error(RemoteAgentV2::Invalid)
+
+    current = attach(agent, journal_id: journal)
+    retry_offer = described_class.commands(current).sole
+    expect(retry_offer.except("offered_at", "generation")).to eq(offer.except("offered_at", "generation"))
+    receipt = claim(retry_offer)
+    expect { described_class.accept_claim(original, receipt) }.to raise_error(RemoteAgentV2::Unauthorized)
+    ack = described_class.accept_claim(current, receipt)
+    expect(ack).to include("disposition" => "authorized", "admit_before" => offer["admit_before"], "receipt_id" => receipt["receipt_id"])
+    expect(described_class.projection(execution)).to include(state: "queued", admission: "claimed", started_at: nil)
+
+    resumed = attach(agent, journal_id: journal)
+    expect(described_class.accept_claim(resumed, receipt.merge("generation" => resumed.generation))).to include(ack.except("generation", "authorized_at"))
+    expect(execution.reload.v2_claim_receipt_id).to eq(receipt["receipt_id"])
+    agent.revoke!
+    expect { described_class.accept_claim(resumed, receipt.merge("generation" => resumed.generation)) }.to raise_error(RemoteAgentV2::Unauthorized)
+  end
+
+  it "does not regrant to a replacement journal or a different receipt from the original journal" do
+    execution
+    original = attach(agent, journal_id: journal)
+    receipt = claim(described_class.commands(original).sole)
+    described_class.accept_claim(original, receipt)
+
+    replacement = attach(agent, journal_id: SecureRandom.uuid)
+    expect(described_class.commands(replacement)).to be_empty
+    expect { described_class.accept_claim(replacement, receipt.merge("generation" => replacement.generation)) }.to raise_error(RemoteAgentV2::Invalid)
+    expect(described_class.projection(execution)).to include(state: "unknown", admission: "unknown")
+
+    current = attach(agent, journal_id: journal)
+    collision = claim(described_class.commands(current).sole)
+    expect(described_class.accept_claim(current, collision)).to include("disposition" => "conflict")
+    expect(execution.reload.v2_claim_receipt_id).to eq(receipt["receipt_id"])
+    expect(described_class.commands(current)).to be_empty
+    expect(described_class.projection(execution)).to include(state: "unknown", admission: "unknown")
+  end
+
+  it "distinguishes expired ungranted work from an expired claim that might have spawned" do
+    ungranted = execution
+    granted = described_class.submit!(placement, argv: [ "/bin/true" ])
+    session = attach(agent, journal_id: journal)
+    first, second = described_class.commands(session).map { |command| claim(command) }
+    described_class.accept_claim(session, second)
+    [ ungranted, granted ].each { |item| item.update!(v2_admit_before: 1.second.ago) }
+
+    expect(described_class.projection(ungranted)).to include(state: "not_started", admission: "not_started")
+    expect(described_class.projection(granted)).to include(state: "unknown", admission: "unknown")
+    expect(described_class.accept_claim(session, first)).to include("disposition" => "expired")
+    expect(described_class.accept_claim(session, second)).to include("disposition" => "expired")
+    expect(described_class.commands(session)).to be_empty
+
+    no_start = started(granted, session).except("started_at").merge("event" => "not_started", "reason" => "lease_expired")
+    expect(described_class.ingest(session, no_start)).to include("type" => "report_ack")
+    expect(described_class.projection(granted)).to include(state: "not_started", admission: "not_started")
+  end
+
+  it "does not reoffer a Stage 3 command after a journal-capable agent connects" do
+    execution
+    legacy = attach(agent)
+    described_class.commands(legacy)
+    current = attach(agent, journal_id: journal)
+    expect(described_class.commands(current)).to be_empty
+    expect(described_class.ingest(current, started(execution, current))).to include("type" => "report_ack")
   end
 end

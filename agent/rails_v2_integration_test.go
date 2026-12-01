@@ -156,29 +156,43 @@ func readV2FixtureEntry(t *testing.T, path string) v2Entry {
 }
 
 type v2LostACK struct {
-	connections, commandCount atomic.Int32
-	ready, started            chan struct{}
-	reports                   chan map[string]any
-	lost, replayACK           chan v2Frame
+	commandCount    atomic.Int32
+	ready, started  chan struct{}
+	reports         chan map[string]any
+	lost, replayACK chan v2Frame
 }
 
 func (fault *v2LostACK) proxy(first, second *http.Transport) http.Handler {
+	return v2FixtureProxy(first, second, func(client, upstream *websocket.Conn, connection int32) {
+		go fault.forwardReports(client, upstream)
+		fault.forwardFrames(upstream, client, connection)
+	})
+}
+
+func v2FixtureProxy(first, second *http.Transport, bridge func(client, upstream *websocket.Conn, connection int32)) http.Handler {
 	forward := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: "localhost"})
 	forward.Transport = first
+	var connections atomic.Int32
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != v2Path {
 			forward.ServeHTTP(w, r)
 			return
 		}
-		number := fault.connections.Add(1)
+		number := connections.Add(1)
 		server := first
 		if number > 1 {
 			server = second
 		}
 		dialer := websocket.Dialer{NetDialContext: server.DialContext, HandshakeTimeout: 5 * time.Second, Subprotocols: websocket.Subprotocols(r)}
-		upstream, _, err := dialer.DialContext(r.Context(), "ws://localhost"+v2Path, http.Header{"Authorization": r.Header.Values("Authorization")})
+		upstream, response, err := dialer.DialContext(r.Context(), "ws://localhost"+v2Path, http.Header{
+			"Authorization": r.Header.Values("Authorization"), "X-Remote-Agent-Journal-Id": r.Header.Values("X-Remote-Agent-Journal-Id"),
+		})
 		if err != nil {
-			http.Error(w, "fixture could not negotiate v2", http.StatusBadGateway)
+			status := http.StatusBadGateway
+			if response != nil {
+				status = response.StatusCode
+			}
+			http.Error(w, "fixture could not negotiate v2", status)
 			return
 		}
 		defer upstream.Close()
@@ -194,8 +208,7 @@ func (fault *v2LostACK) proxy(first, second *http.Transport) http.Handler {
 		client.SetPongHandler(func(data string) error {
 			return upstream.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
 		})
-		go fault.forwardReports(client, upstream)
-		fault.forwardFrames(upstream, client, number)
+		bridge(client, upstream, number)
 	})
 }
 

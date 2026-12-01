@@ -10,7 +10,8 @@ class RemoteAgentV2
   MAX_SPEC_BYTES = 4096
   UUID = /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/
   REPORT_KEYS = %w[type generation report_id execution_id placement_id start_command_id spec_hash revision event].freeze
-  NO_START_REASONS = { "not_started" => %w[lease_expired], "failed_to_start" => %w[spawn_failed capture_open_failed], "unknown" => %w[agent_restarted wait_unconfirmed] }.freeze
+  RECEIPT_KEYS = %w[type generation execution_id command_id placement_id spec_hash receipt_id].freeze
+  NO_START_REASONS = { "not_started" => %w[lease_expired authority_lost], "failed_to_start" => %w[spawn_failed capture_open_failed], "unknown" => %w[agent_restarted wait_unconfirmed] }.freeze
 
   # Pilot enrollment and admission are operator-only. The public Workspace API
   # scopes to v1; this slice has no public v2 create/read or lifecycle endpoints.
@@ -66,11 +67,11 @@ class RemoteAgentV2
     end
   end
 
-  def self.attach!(session)
+  def self.attach!(session, journal_id: nil)
     with_session(session, attached: false) do
-      raise Unauthorized if session.v2_connected_at?
+      raise Unauthorized if session.v2_connected_at? || (journal_id && !UUID.match?(journal_id))
 
-      session.update!(v2_connected_at: Time.current)
+      session.update!(v2_connected_at: Time.current, v2_journal_id: journal_id)
     end
   end
 
@@ -84,31 +85,60 @@ class RemoteAgentV2
     # Reauthentication or revocation already retired this session.
   end
 
-  def self.commands(session)
+  def self.commands(session, sent: [])
     with_session(session) do |agent|
       now = Time.current
-      executions_for(agent).where(state: "queued", v2_offered_at: nil).where("v2_admit_before > ?", now)
+      candidates = executions_for(agent).where(state: "queued", v2_claim_conflict: false).where("v2_admit_before > ?", now).where.not(ref: sent)
+      unoffered = candidates.where(v2_offered_at: nil)
+      # Stage 3 had no claim handshake, so an offer without a journal ID can
+      # never be replayed. A Stage 4 offer is bound before the socket sees it.
+      candidates = session.v2_journal_id ? unoffered.or(candidates.where(v2_journal_id: session.v2_journal_id)) : unoffered
+      candidates
         .includes(workspace: :remote_workspace_placement).order(:id).limit(BATCH_SIZE).map do |execution|
-          # A committed offer is potentially delivered, even if the socket dies
-          # before it actually writes. It is never reissued in this slice.
-          execution.update!(v2_offered_at: now)
-          { "type" => "command", "kind" => "start_execution", "generation" => session.generation,
+          execution.update!(v2_offered_at: now, v2_journal_id: session.v2_journal_id) unless execution.v2_offered_at?
+          frame = { "type" => "command", "kind" => "start_execution", "generation" => session.generation,
             "execution_id" => execution.ref, "command_id" => execution.remote_operation_id, "spec_hash" => execution.spec_hash,
             "placement_id" => execution.workspace.remote_workspace_placement.reporting_key,
             "spec_json" => execution.remote_spec.fetch("spec_json"), "offered_at" => now.iso8601(6), "admit_before" => execution.v2_admit_before.iso8601(6) }
+          frame["journal_id"] = session.v2_journal_id if session.v2_journal_id
+          frame
         end
+    end
+  end
+
+  def self.accept_claim(session, message)
+    with_session(session) do |agent|
+      check_generation!(session, message)
+      receipt = message["receipt_id"]
+      raise Invalid unless session.v2_journal_id && message["type"] == "command_receipt" &&
+        message.keys.sort == RECEIPT_KEYS.sort && receipt.is_a?(String) && UUID.match?(receipt)
+
+      execution = assigned_execution!(agent, session, message, "command_id")
+      raise Invalid unless execution.v2_journal_id
+
+      ack = message.slice("generation", "execution_id", "command_id", "receipt_id").merge("type" => "command_ack")
+      if execution.v2_claim_conflict? || (execution.v2_claim_receipt_id && execution.v2_claim_receipt_id != receipt)
+        execution.update!(v2_claim_conflict: true) unless execution.v2_claim_conflict?
+        next ack.merge("disposition" => "conflict")
+      end
+      # An in-flight duplicate receipt may arrive after the process report.
+      next ack.merge("disposition" => "settled") unless execution.state == "queued"
+
+      now = Time.current
+      next ack.merge("disposition" => "expired") unless execution.v2_admit_before > now
+
+      execution.update!(v2_claim_receipt_id: receipt) unless execution.v2_claim_receipt_id
+      ack.merge("disposition" => "authorized", "authorized_at" => now.iso8601(6), "admit_before" => execution.v2_admit_before.iso8601(6))
     end
   end
 
   def self.ingest(session, message)
     with_session(session) do |agent|
-      raise Unauthorized unless message["generation"].is_a?(Integer) && message["generation"] == session.generation
-      raise Invalid unless message["type"] == "report" && message["execution_id"].is_a?(String)
+      check_generation!(session, message)
+      raise Invalid unless message["type"] == "report" && message["report_id"].is_a?(String) && UUID.match?(message["report_id"])
 
-      execution = executions_for(agent).find_by(ref: message["execution_id"])
-      raise Invalid unless execution&.v2_offered_at && message["report_id"].is_a?(String) && UUID.match?(message["report_id"]) &&
-        execution.workspace.remote_workspace_placement.reporting_key == message["placement_id"] &&
-        execution.remote_operation_id == message["start_command_id"] && execution.spec_hash == message["spec_hash"]
+      execution = assigned_execution!(agent, session, message, "start_command_id")
+      raise Invalid if execution.v2_journal_id && !execution.v2_claim_receipt_id && message["event"] != "not_started"
       revision = message["revision"]
       raise Invalid unless revision.is_a?(Integer) && revision.positive?
 
@@ -140,7 +170,8 @@ class RemoteAgentV2
       output = report&.evidence&.fetch("output", nil)
       pending = %w[queued running].include?(state) || output&.values&.none? { |stream| stream.fetch("capture_failed") }
       { state:, observation:, started_at: execution.started_at, finished_at: execution.finished_at, exit_code: execution.exit_code,
-        revision: report&.revision, last_observed_at: report&.created_at, output:, output_delivery: pending ? "pending" : "unavailable" }
+        admission: admission_for(execution, state), revision: report&.revision, last_observed_at: report&.created_at,
+        output:, output_delivery: pending ? "pending" : "unavailable" }
     end
   end
 
@@ -148,9 +179,7 @@ class RemoteAgentV2
     state = execution.state
     observation = case state
     when "queued"
-      if execution.v2_admit_before <= Time.current
-        state = execution.v2_offered_at ? "unknown" : "not_started"
-      end
+      state = queued_state(execution)
       state == "queued" ? "unconfirmed" : state == "unknown" ? "unknown" : "confirmed"
     when "running"
       agent = execution.workspace.remote_workspace_placement.remote_agent
@@ -161,6 +190,47 @@ class RemoteAgentV2
     else "confirmed"
     end
     [ state, observation ]
+  end
+
+  def self.queued_state(execution)
+    return "unknown" if execution.v2_claim_conflict?
+
+    if execution.v2_journal_id
+      latest_journal = execution.workspace.remote_workspace_placement.remote_agent.remote_agent_sessions
+        .where.not(v2_connected_at: nil).order(generation: :desc).pick(:v2_journal_id)
+      return "unknown" if latest_journal != execution.v2_journal_id
+    end
+    return "queued" if execution.v2_admit_before > Time.current
+
+    # An unoffered or journal-bound never-authorized command cannot spawn.
+    execution.v2_claim_receipt_id || (execution.v2_offered_at && !execution.v2_journal_id) ? "unknown" : "not_started"
+  end
+
+  def self.admission_for(execution, state)
+    # A missing outcome does not erase a previously confirmed spawn.
+    return "started" if execution.started_at?
+
+    case state
+    when "unknown" then "unknown"
+    when "not_started", "failed_to_start" then "not_started"
+    else
+      execution.v2_claim_receipt_id ? "claimed" : "unconfirmed"
+    end
+  end
+
+  def self.check_generation!(session, message)
+    raise Unauthorized unless message["generation"].is_a?(Integer) && message["generation"] == session.generation
+  end
+
+  def self.assigned_execution!(agent, session, message, command_key)
+    raise Invalid unless message["execution_id"].is_a?(String)
+
+    execution = executions_for(agent).find_by(ref: message["execution_id"])
+    raise Invalid unless execution&.v2_offered_at && (!execution.v2_journal_id || execution.v2_journal_id == session.v2_journal_id) &&
+      execution.workspace.remote_workspace_placement.reporting_key == message["placement_id"] &&
+      execution.remote_operation_id == message[command_key] && execution.spec_hash == message["spec_hash"]
+
+    execution
   end
 
   def self.with_session(session, attached: true)
@@ -234,5 +304,6 @@ class RemoteAgentV2
       "started_at" => execution.started_at, "finished_at" => execution.finished_at, "exit_code" => execution.exit_code })
   end
 
-  private_class_method :observation_for, :with_session, :require_pilot!, :pilot_placement?, :executions_for, :apply_report!, :parse_time, :valid_output?, :append_event!
+  private_class_method :observation_for, :queued_state, :admission_for, :check_generation!, :assigned_execution!, :with_session,
+    :require_pilot!, :pilot_placement?, :executions_for, :apply_report!, :parse_time, :valid_output?, :append_event!
 end

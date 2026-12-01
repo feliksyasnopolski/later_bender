@@ -28,7 +28,7 @@ class RemoteAgentV2Websocket
     session = RemoteAgentSession.authenticate(token)
     return [ 401, {}, [] ] unless session
 
-    RemoteAgentV2.attach!(session)
+    RemoteAgentV2.attach!(session, journal_id: env["HTTP_X_REMOTE_AGENT_JOURNAL_ID"])
     Connection.new(env, session).run
     [ -1, {}, [] ]
   rescue RemoteAgentV2::Unauthorized, ActiveRecord::RecordNotFound
@@ -44,6 +44,7 @@ class RemoteAgentV2Websocket
       @session = session
       @session_id = session.id
       @generation = session.generation
+      @journal_id = session.v2_journal_id
       @work = SizedQueue.new(16)
       @responses = SizedQueue.new(16)
       @driver = WebSocket::Driver.rack(self, protocols: [ SUBPROTOCOL ], max_length: MAX_FRAME)
@@ -56,7 +57,9 @@ class RemoteAgentV2Websocket
       env.fetch("rack.hijack").call
       @io = env.fetch("rack.hijack_io")
       @driver.start
-      send_frame("type" => "ready", "generation" => @generation, "server_time" => Time.current.iso8601(6))
+      ready = { "type" => "ready", "generation" => @generation, "server_time" => Time.current.iso8601(6) }
+      ready["journal_id"] = @journal_id if @journal_id
+      send_frame(ready)
       worker = Thread.new { process_work }
       run_socket
     rescue EOFError, IOError, SystemCallError, ThreadError, ClosedQueueError, JSON::ParserError
@@ -134,9 +137,13 @@ class RemoteAgentV2Websocket
 
     def receive(raw)
       message = JSON.parse(raw)
-      raise IOError unless message.is_a?(Hash) && message["type"] == "report"
+      raise IOError unless message.is_a?(Hash)
 
-      enqueue(:report, message)
+      case message["type"]
+      when "report" then enqueue(:report, message)
+      when "command_receipt" then enqueue(:claim, message)
+      else raise IOError
+      end
     end
 
     def enqueue(type, message = nil)
@@ -150,15 +157,22 @@ class RemoteAgentV2Websocket
     end
 
     def process_work
+      sent = []
       until @work.closed?
         type, message = @work.pop
         case type
         when :commands
-          database { RemoteAgentV2.commands(@session) }.each { |command| @responses.push(command, true) }
+          database { RemoteAgentV2.commands(@session, sent:) }.each do |command|
+            @responses.push(command, true)
+            sent << command.fetch("execution_id")
+          end
         when :heartbeat
           database { RemoteAgentV2.heartbeat!(@session) }
         when :report
           ack = database { RemoteAgentV2.ingest(@session, message) }
+          @responses.push(ack, true)
+        when :claim
+          ack = database { RemoteAgentV2.accept_claim(@session, message) }
           @responses.push(ack, true)
         end
       end
