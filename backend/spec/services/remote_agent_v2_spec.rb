@@ -40,6 +40,17 @@ RSpec.describe RemoteAgentV2 do
     expect { described_class.attach!(session) }.to raise_error(RemoteAgentV2::Unauthorized)
   end
 
+  it "provisions native macOS only after pilot opt-in and rejects Windows placements" do
+    agent.update!(platform: "darwin", architecture: "arm64")
+    expect { described_class.provision!(agent) }.to raise_error(RemoteAgentV2::Unauthorized)
+    described_class.enable!(agent)
+    mac_placement = described_class.provision!(agent)
+    expect(mac_placement.workspace).to have_attributes(environment: "darwin", architecture: "arm64", remote_protocol_version: 2)
+
+    agent.update!(platform: "windows")
+    expect { described_class.provision!(agent) }.to raise_error(RemoteAgentV2::Invalid)
+  end
+
   it "records a Workspace-shaped invocation and rejects invalid or secret execution specs without queuing them" do
     execution = described_class.submit!(placement, command: "cat", cwd: "/workspace/sub/../child", env: { "LABEL.extra" => "value" },
       stdin: "hello\0world", pty: true, timeout_seconds: 0.75)

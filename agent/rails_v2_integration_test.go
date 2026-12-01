@@ -1,4 +1,4 @@
-//go:build rails_integration && linux
+//go:build rails_integration && (linux || darwin)
 
 package main
 
@@ -25,7 +25,7 @@ import (
 func TestRailsV2DurableReport(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	root := t.TempDir()
+	root := railsFixtureDir(t)
 	binary := filepath.Join(root, "agent")
 	runFixtureCommand(t, exec.CommandContext(ctx, "go", "build", "-o", binary, "."))
 	fixture := newRailsWSSFixture(t, ctx, root)

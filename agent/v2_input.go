@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package main
 
@@ -49,6 +49,11 @@ func prepareV2ProcessIO(cmd *exec.Cmd, spec v2ExecutionSpec, stdout *v2Capture) 
 			return nil, err
 		}
 		io.input, io.child = os.NewFile(uintptr(fd), "v2 PTY master"), slave
+		if err := io.input.SetDeadline(time.Time{}); err != nil {
+			io.input.Close()
+			slave.Close()
+			return nil, err
+		}
 		stdout.writer.Close()
 		stdout.reader.Close()
 		stdout.reader, stdout.terminal = io.input, true

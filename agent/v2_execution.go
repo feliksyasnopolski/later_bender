@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package main
 
@@ -72,7 +72,7 @@ func (c *v2Capture) drain() {
 	_ = c.writer.Close()
 	go func() {
 		_, err := io.Copy(c, c.reader)
-		// Linux returns EIO when the last PTY slave closes.
+		// A PTY master can return EIO when the last slave closes.
 		if c.terminal && errors.Is(err, syscall.EIO) {
 			err = nil
 		}
@@ -223,18 +223,25 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan s
 	}
 	// After this durable boundary a crash is ambiguous. Recheck authority
 	// after fsync, as close to the OS call as possible.
-	if offer.socket.Err() != nil || ctx.Err() != nil {
-		return j.append(ref, v2Report{Event: "not_started", Reason: "authority_lost"})
+	var denied string
+	err = v2WithSpawnCwd(cwd, func() error {
+		switch {
+		case offer.socket.Err() != nil || ctx.Err() != nil:
+			denied = "authority_lost"
+		case !time.Now().Before(offer.deadline):
+			denied = "lease_expired"
+		case v2Stopped(stopped):
+			denied = "cancelled"
+		default:
+			// Cancellation after this check belongs to the live owner.
+			return terminal.start(cmd)
+		}
+		return nil
+	})
+	if denied != "" {
+		return j.append(ref, v2Report{Event: "not_started", Reason: denied})
 	}
-	if !time.Now().Before(offer.deadline) {
-		return j.append(ref, v2Report{Event: "not_started", Reason: "lease_expired"})
-	}
-	// This is the dispatch boundary: cancellation published before this
-	// check prevents Start; cancellation after it belongs to the live owner.
-	if v2Stopped(stopped) {
-		return j.append(ref, v2Report{Event: "not_started", Reason: "cancelled"})
-	}
-	if err := terminal.start(cmd); err != nil {
+	if err != nil {
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "spawn_failed"})
 	}
 	started := time.Now()

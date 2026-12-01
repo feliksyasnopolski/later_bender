@@ -35,7 +35,7 @@ class RemoteAgentV2
     agent.user.with_lock do
       agent.with_lock do
         require_pilot!(agent)
-        raise Invalid unless agent.supported_executors.include?("native") && agent.platform == "linux"
+        raise Invalid unless agent.supported_executors.include?("native") && agent.platform.in?(%w[linux darwin])
 
         workspace = agent.user.workspaces.create!(remote_protocol_version: 2, state: "ready", environment: agent.platform,
           architecture: agent.architecture, os_name: agent.platform, os_version: "unknown", shell: "/bin/sh", last_activity_at: Time.current)

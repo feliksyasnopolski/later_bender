@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package main
 
@@ -17,18 +17,6 @@ const v2TerminateGrace = 2 * time.Second
 type v2ExitObservation struct {
 	at  time.Time
 	err error
-}
-
-// Observe without reaping: the unreaped child pins its PID (also the PGID)
-// until all group signaling is done. Never do this with a PID from the journal.
-func observeV2Exit(pid, options int) (bool, error) {
-	for {
-		var info unix.Siginfo
-		err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT|options, nil)
-		if err != unix.EINTR {
-			return info.Signo != 0, err
-		}
-	}
 }
 
 func superviseV2Process(ctx context.Context, stopped <-chan struct{}, cmd *exec.Cmd, deadline time.Time, terminal *v2ProcessIO, input *v2InputMailbox) v2Report {

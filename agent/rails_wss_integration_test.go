@@ -31,7 +31,7 @@ import (
 func TestRailsWSSRecovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	root := t.TempDir()
+	root := railsFixtureDir(t)
 	binary := filepath.Join(root, "agent")
 	runFixtureCommand(t, exec.CommandContext(ctx, "go", "build", "-o", binary, "."))
 	transport, fixture, railsLog := startRailsWSSFixture(t, ctx, root)
@@ -236,6 +236,26 @@ type railsWSSFixture struct {
 	root, backend string
 	command       func(string, ...string) *exec.Cmd
 	tokens        railsFixtureTokens
+}
+
+func railsFixtureDir(t *testing.T) string {
+	t.Helper()
+	// PostgreSQL and Puma need short Unix socket paths even on macOS, where
+	// TMPDIR already includes a long per-user prefix. Canonicalize it for cwd checks.
+	root, err := os.MkdirTemp("", "lbwss-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(root); err != nil {
+			t.Error(err)
+		}
+	})
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return canonical
 }
 
 func newRailsWSSFixture(t *testing.T, ctx context.Context, root string) railsWSSFixture {

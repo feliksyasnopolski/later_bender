@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package main
 
@@ -101,15 +101,6 @@ func (j *v2Journal) cleanWorkspace(ctx context.Context, command v2Cleanup) error
 	})
 }
 
-func v2OpenCleanupDir(parent int, name string) (int, error) {
-	// NO_XDEV includes bind mounts, even on the same filesystem. Fail closed
-	// if the kernel does not support this check. All names are single components.
-	return unix.Openat2(parent, name, &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_BENEATH,
-	})
-}
-
 func v2RemoveWorkspaceDir(ctx context.Context, parent int, name string, depth int) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -141,7 +132,7 @@ func v2RemoveWorkspaceDir(ctx context.Context, parent int, name string, depth in
 			// Unlink files and symlinks themselves. A mounted file fails unlink;
 			// a mounted directory cannot be opened for recursive traversal.
 			err := unix.Unlinkat(fd, child, 0)
-			if errors.Is(err, unix.EISDIR) {
+			if v2UnlinkDirectory(err) {
 				err = v2RemoveWorkspaceDir(ctx, fd, child, depth+1)
 			}
 			if err != nil && !errors.Is(err, unix.ENOENT) {

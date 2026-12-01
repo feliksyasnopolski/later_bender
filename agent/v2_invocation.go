@@ -1,10 +1,9 @@
-//go:build linux
+//go:build linux || darwin
 
 package main
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,11 +63,11 @@ func v2RelativeCwd(cwd string) (string, error) {
 	return clean, nil
 }
 
-// Pin each directory without following symlinks. The child's chdir uses the
-// open descriptor before exec closes it, so a concurrent rename cannot replace
-// a checked component with a symlink. Native execution is not a sandbox.
+// Pin each directory without following symlinks. Spawn uses the open descriptor,
+// so a rename cannot replace the checked cwd with a symlink. Native execution
+// is not a sandbox.
 func openV2Cwd(root, placement, relative string) (*os.File, error) {
-	const flags = unix.O_PATH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	const flags = v2CwdOpenMode | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 	fd, err := unix.Open(root, flags, 0)
 	if err != nil {
 		return nil, err
@@ -111,16 +110,15 @@ func (spec v2ExecutionSpec) command(workspace string, cwd *os.File) *exec.Cmd {
 			path = value
 		}
 	}
-	dir := fmt.Sprintf("/proc/self/fd/%d", cwd.Fd())
+	dir := v2CommandDir(cwd)
 	executable := argv[0]
 	if !strings.ContainsRune(executable, '/') {
 		for _, entry := range filepath.SplitList(path) {
 			candidate := filepath.Join(entry, executable)
-			lookup := candidate
-			if !filepath.IsAbs(lookup) {
-				lookup = filepath.Join(dir, lookup)
-			}
-			if info, err := os.Stat(lookup); err == nil && info.Mode().IsRegular() && unix.Faccessat(unix.AT_FDCWD, lookup, unix.X_OK, unix.AT_EACCESS) == nil {
+			var info unix.Stat_t
+			fd := int(cwd.Fd())
+			if unix.Fstatat(fd, candidate, &info, 0) == nil && info.Mode&unix.S_IFMT == unix.S_IFREG &&
+				unix.Faccessat(fd, candidate, unix.X_OK, unix.AT_EACCESS) == nil {
 				return &exec.Cmd{Path: candidate, Args: argv, Dir: dir, Env: env}
 			}
 		}

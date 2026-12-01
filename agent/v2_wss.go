@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package main
 
@@ -51,6 +51,9 @@ type v2ProtocolError struct{ reason string }
 func (e v2ProtocolError) Error() string { return e.reason }
 
 func runV2(ctx context.Context, client *Client, store Store, identity *Identity) (result error) {
+	if err := v2PlatformReady(); err != nil {
+		return err
+	}
 	journal, err := openV2Journal(store)
 	if err != nil {
 		return err

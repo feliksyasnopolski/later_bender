@@ -1,4 +1,4 @@
-//go:build rails_integration && linux
+//go:build rails_integration && (linux || darwin)
 
 package main
 

@@ -1,4 +1,4 @@
-//go:build rails_integration && linux
+//go:build rails_integration && (linux || darwin)
 
 package main
 
@@ -181,7 +181,7 @@ type v2FrameForwarder func(v2Frame, int32, *websocket.Conn, int, []byte) bool
 
 func newV2AdmissionFixture(t *testing.T, ctx context.Context, agentward, railsward v2FrameForwarder) v2AdmissionFixture {
 	t.Helper()
-	root := t.TempDir()
+	root := railsFixtureDir(t)
 	binary := filepath.Join(root, "agent")
 	runFixtureCommand(t, exec.CommandContext(ctx, "go", "build", "-race", "-o", binary, "."))
 	fixture := newRailsWSSFixture(t, ctx, root)
