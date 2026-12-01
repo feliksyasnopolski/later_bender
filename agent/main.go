@@ -19,11 +19,13 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -1813,7 +1815,9 @@ func main() {
 	case "v1":
 		err = run(ctx, c, s, id)
 	case "v2":
-		err = runV2(ctx, c, s, id)
+		shutdown, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		err = runV2(shutdown, c, s, id)
+		stop()
 	default:
 		log.Fatal("unknown control protocol")
 	}

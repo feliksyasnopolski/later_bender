@@ -187,6 +187,44 @@ RSpec.describe RemoteAgentV2 do
     expect(described_class.ingest(current, started(execution, current))).to include("type" => "report_ack")
   end
 
+  it "fences admission when cancellation commits before a grant, even with an offer in flight" do
+    execution
+    session = attach(agent, journal_id: journal)
+    receipt = claim(described_class.commands(session).sole)
+    cancelled = described_class.cancel!(execution)
+    expect(described_class.cancel!(execution).cancel_operation_id).to eq(cancelled.cancel_operation_id)
+    expect(described_class.accept_claim(session, receipt)).to include("disposition" => "cancelled")
+    expect(execution.reload).to have_attributes(state: "not_started", started_at: nil, v2_claim_receipt_id: nil)
+    expect(described_class.commands(session)).to be_empty
+    report = started(execution, session)
+    expect { described_class.ingest(session, report) }.to raise_error(RemoteAgentV2::Invalid)
+
+    no_start = report.except("started_at").merge("event" => "not_started", "reason" => "cancelled")
+    ack = described_class.ingest(session, no_start)
+    expect(ack).to include("type" => "report_ack", "revision" => 1)
+    expect(described_class.ingest(session, no_start)).to eq(ack)
+    expect(execution.workspace.workspace_events.order(:sequence).map { |event| event.payload.fetch("state") }).to eq(%w[queued not_started])
+  end
+
+  it "only sends a granted cancellation to the original journal without settling process state" do
+    execution
+    session = attach(agent, journal_id: journal)
+    receipt = claim(described_class.commands(session).sole)
+    described_class.accept_claim(session, receipt)
+    cancelled = described_class.cancel!(execution)
+    expect(cancelled).to have_attributes(state: "queued", started_at: nil, v2_claim_receipt_id: receipt["receipt_id"])
+
+    other = attach(agent, journal_id: SecureRandom.uuid)
+    expect(described_class.commands(other)).to be_empty
+    resumed = attach(agent, journal_id: journal)
+    frame = described_class.commands(resumed).sole
+    expect(frame).to include(receipt.except("generation", "type").merge("type" => "cancel_execution", "cancel_command_id" => cancelled.cancel_operation_id,
+      "generation" => resumed.generation, "journal_id" => journal))
+    expect(described_class.commands(resumed, sent: [ cancelled.cancel_operation_id ])).to be_empty
+    expect(described_class.accept_claim(resumed, receipt.merge("generation" => resumed.generation))).to include("disposition" => "cancelled")
+    expect(execution.remote_execution_reports).to be_empty
+  end
+
   context "with v2 output" do
     let(:session) do
       execution

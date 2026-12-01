@@ -3,7 +3,9 @@ class WorkspaceExecution < ApplicationRecord
   has_many :remote_execution_reports
   MAX_REMOTE_OUTPUT_BYTES = 1.megabyte
   STATES = %w[running exited timed_out cancelled failed_to_start lost].freeze
-  V2_STATES = %w[queued running exited failed_to_start not_started unknown].freeze
+  V2_FINISHED_STATES = %w[exited timed_out cancelled].freeze
+  V2_OUTPUT_PENDING_STATES = (%w[queued running] + V2_FINISHED_STATES).freeze
+  V2_STATES = (V2_OUTPUT_PENDING_STATES + %w[failed_to_start not_started unknown]).freeze
   scope :readable, -> { joins(:workspace).where("workspaces.remote_protocol_version = 1 OR (workspaces.remote_protocol_version = 2 AND workspace_executions.started_at IS NOT NULL)") }
   validates :ref, :state, :stdout_handle, :stderr_handle, presence: true
   validates :state, inclusion: { in: ->(execution) { execution.reporting_v2? ? V2_STATES : STATES } }
@@ -23,7 +25,7 @@ class WorkspaceExecution < ApplicationRecord
     receipt = v2_output_receipts[stream.to_s]
     return receipt.fetch("status") if receipt
 
-    %w[queued running exited].include?(state) ? "pending" : "unavailable"
+    V2_OUTPUT_PENDING_STATES.include?(state) ? "pending" : "unavailable"
   end
 
   def failure_projection

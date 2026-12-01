@@ -10,6 +10,7 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 )
 
 const v2OutputLimit = 1024 * 1024
+const v2DefaultTimeout = 10 * time.Second
 
 type v2Offer struct {
 	claim    v2Entry
@@ -44,9 +46,13 @@ type v2Capture struct {
 func openV2Capture(path string) (*v2Capture, error) {
 	// An interrupted preflight can leave empty files. Only an unattempted
 	// claim reaches here; previously observed bytes stay intact.
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, err
+	}
+	if info, err := file.Stat(); err != nil || !info.Mode().IsRegular() {
+		file.Close()
+		return nil, errors.New("invalid v2 capture file")
 	}
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -107,37 +113,56 @@ func (c *v2Capture) finish() v2Stream {
 	return c.state
 }
 
-func (command v2Command) argv() ([]string, error) {
+type v2ExecutionSpec struct {
+	Argv           []string `json:"argv"`
+	TimeoutSeconds *float64 `json:"timeout_seconds"`
+}
+
+func (spec v2ExecutionSpec) timeout() time.Duration {
+	if spec.TimeoutSeconds == nil {
+		return v2DefaultTimeout
+	}
+	return time.Duration(math.Round(*spec.TimeoutSeconds * float64(time.Second)))
+}
+
+func (command v2Command) spec() (v2ExecutionSpec, error) {
+	var spec v2ExecutionSpec
 	if !wssExecutionID.MatchString(command.ExecutionID) || !wssOperationID.MatchString(command.CommandID) ||
 		!v2UUID.MatchString(command.PlacementID) || command.AdmitBefore.IsZero() || len(command.SpecJSON) > 4096 {
-		return nil, errors.New("invalid v2 command identity")
+		return spec, errors.New("invalid v2 command identity")
 	}
 	sum := sha256.Sum256([]byte(command.SpecJSON))
-	var spec struct {
-		Argv []string `json:"argv"`
-	}
 	if hex.EncodeToString(sum[:]) != command.SpecHash || json.Unmarshal([]byte(command.SpecJSON), &spec) != nil ||
 		len(spec.Argv) == 0 || len(spec.Argv) > 64 || !filepath.IsAbs(spec.Argv[0]) {
-		return nil, errors.New("invalid v2 command spec")
+		return spec, errors.New("invalid v2 command spec")
 	}
 	for _, arg := range spec.Argv {
 		if strings.ContainsRune(arg, 0) {
-			return nil, errors.New("invalid v2 command argument")
+			return spec, errors.New("invalid v2 command argument")
 		}
 	}
-	return spec.Argv, nil
+	if seconds := spec.TimeoutSeconds; seconds != nil && (*seconds < 0.001 || *seconds > 3600) {
+		return spec, errors.New("invalid v2 execution timeout")
+	}
+	return spec, nil
 }
 
-func (j *v2Journal) execute(ctx context.Context, offer v2Offer) error {
-	if !j.claimUnattempted(offer.claim) || ctx.Err() != nil || offer.socket.Err() != nil {
+func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan struct{}) error {
+	if !j.claimUnattempted(offer.claim) || ctx.Err() != nil {
 		return nil
 	}
 	command := offer.claim.Command
 	ref := command.ExecutionID
+	if v2Stopped(stopped) {
+		return j.append(ref, v2Report{Event: "not_started", Reason: "cancelled"})
+	}
+	if offer.socket.Err() != nil {
+		return nil
+	}
 	if offer.expired || !time.Now().Before(offer.deadline) {
 		return j.append(ref, v2Report{Event: "not_started", Reason: "lease_expired"})
 	}
-	argv, err := command.argv()
+	spec, err := command.spec()
 	if err != nil {
 		return err
 	}
@@ -156,18 +181,18 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer) error {
 	}
 	defer stderr.close()
 
+	if v2Stopped(stopped) {
+		return j.append(ref, v2Report{Event: "not_started", Reason: "cancelled"})
+	}
 	if offer.socket.Err() != nil || ctx.Err() != nil {
 		return nil // No spawn intent yet; a fresh generation can reauthorize it.
 	}
 	if !time.Now().Before(offer.deadline) {
 		return j.append(ref, v2Report{Event: "not_started", Reason: "lease_expired"})
 	}
-	processCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(processCtx, argv[0], argv[1:]...)
+	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...)
 	cmd.Dir = workspace
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C"}
-	cmd.Cancel = func() error { return terminateProcess(cmd.Process.Pid, true) }
 	cmd.Stdout, cmd.Stderr = stdout.writer, stderr.writer
 	attempt, err := j.beginSpawn(offer.claim)
 	if err != nil || !attempt {
@@ -181,15 +206,27 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer) error {
 	if !time.Now().Before(offer.deadline) {
 		return j.append(ref, v2Report{Event: "not_started", Reason: "lease_expired"})
 	}
+	// This is the dispatch boundary: cancellation published before this
+	// check prevents Start; cancellation after it belongs to the live owner.
+	if v2Stopped(stopped) {
+		return j.append(ref, v2Report{Event: "not_started", Reason: "cancelled"})
+	}
 	if _, err := startNativeCommand(cmd, false); err != nil {
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "spawn_failed"})
 	}
-	started := time.Now().UTC()
+	started := time.Now()
 	stdout.drain()
 	stderr.drain()
-	startedErr := j.append(ref, v2Report{Event: "started", StartedAt: &started})
-	_ = cmd.Wait()
-	finished := time.Now().UTC()
+	processCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	result := make(chan v2Report, 1)
+	go func() { result <- superviseV2Process(processCtx, stopped, cmd, started.Add(spec.timeout())) }()
+	startedUTC := started.UTC()
+	startedErr := j.append(ref, v2Report{Event: "started", StartedAt: &startedUTC})
+	if startedErr != nil {
+		cancel() // Still stop, reap and drain the child before releasing ownership.
+	}
+	report := <-result
 	drainBy := time.Now().Add(time.Second)
 	stdout.boundDrain(drainBy)
 	stderr.boundDrain(drainBy)
@@ -197,9 +234,8 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer) error {
 	if startedErr != nil {
 		return startedErr
 	}
-	if cmd.ProcessState == nil {
-		return j.append(ref, v2Report{Event: "unknown", Reason: "wait_unconfirmed"})
+	if report.Event == "finished" {
+		report.Output = output
 	}
-	code := cmd.ProcessState.ExitCode()
-	return j.append(ref, v2Report{Event: "finished", FinishedAt: &finished, ExitCode: &code, Output: output})
+	return j.append(ref, report)
 }

@@ -11,10 +11,12 @@ class RemoteAgentV2
   UUID = /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/
   REPORT_KEYS = %w[type generation report_id execution_id placement_id start_command_id spec_hash revision event].freeze
   RECEIPT_KEYS = %w[type generation execution_id command_id placement_id spec_hash receipt_id].freeze
-  NO_START_REASONS = { "not_started" => %w[lease_expired authority_lost], "failed_to_start" => %w[spawn_failed capture_open_failed], "unknown" => %w[agent_restarted wait_unconfirmed] }.freeze
+  NO_START_REASONS = { "not_started" => %w[lease_expired authority_lost cancelled], "failed_to_start" => %w[spawn_failed capture_open_failed], "unknown" => %w[agent_restarted wait_unconfirmed] }.freeze
+  FINISHED_FIELDS = %w[exit_code finished_at output].freeze
+  STOP_STATES = { "timeout" => "timed_out", "cancelled" => "cancelled", "agent_shutdown" => "exited" }.freeze
 
-  # Pilot enrollment and admission are operator-only. The public Workspace API
-  # scopes to v1; this slice has no public v2 create/read or lifecycle endpoints.
+  # Pilot enrollment, admission and cancellation are operator-only. Public
+  # reads can address spawn-confirmed evidence through the existing routes.
   def self.enable!(agent)
     agent.with_lock do
       raise Invalid unless agent.enabled? && agent.revoked_at.nil? && !agent.remote_workspace_placements.exists?
@@ -38,10 +40,13 @@ class RemoteAgentV2
     end
   end
 
-  def self.submit!(placement, argv:)
-    spec_json = JSON.generate("argv" => argv)
+  def self.submit!(placement, argv:, timeout_seconds: nil)
     raise Invalid unless argv.is_a?(Array) && argv.size.between?(1, 64) && argv.all? { |arg| arg.is_a?(String) && !arg.include?("\0") } &&
-      argv.first.start_with?("/") && spec_json.bytesize <= MAX_SPEC_BYTES
+      argv.first.start_with?("/")
+    raise Invalid unless timeout_seconds.nil? || ((timeout_seconds.is_a?(Integer) || timeout_seconds.is_a?(Float)) && timeout_seconds.between?(0.001, 3600))
+
+    spec_json = JSON.generate({ "argv" => argv, "timeout_seconds" => timeout_seconds }.compact)
+    raise Invalid if spec_json.bytesize > MAX_SPEC_BYTES
 
     agent = placement.remote_agent
     agent.with_lock do
@@ -58,12 +63,36 @@ class RemoteAgentV2
       workspace.with_lock do
         ref = "WSE-#{SecureRandom.hex(12)}"
         execution = workspace.workspace_executions.create!(ref:, sequence: workspace.workspace_executions.maximum(:sequence).to_i + 1,
-          state: "queued", invocation: { "kind" => "argv", "argv" => argv }, remote_spec: { "spec_json" => spec_json },
+          state: "queued", invocation: { "kind" => "argv", "argv" => argv }, remote_spec: { "spec_json" => spec_json }, requested_timeout_seconds: timeout_seconds,
           spec_hash: Digest::SHA256.hexdigest(spec_json), remote_operation_id: "WSOP-#{SecureRandom.hex(16)}",
           v2_admit_before: ADMISSION_WINDOW.from_now, stdout_handle: "#{ref}:stdout", stderr_handle: "#{ref}:stderr")
         append_event!(execution, "queued")
         execution
       end
+    end
+  end
+
+  def self.cancel!(execution)
+    agent = execution.workspace.remote_workspace_placement&.remote_agent
+    raise Invalid unless agent
+
+    agent.with_lock do
+      require_pilot!(agent)
+      target = executions_for(agent).find_by(id: execution.id)
+      raise Invalid unless target
+      next target if target.cancel_operation_id? || !%w[queued running].include?(target.state)
+      # Pre-handshake offers are ambiguous: there is no bound journal to stop.
+      raise Invalid if target.v2_offered_at? && !target.v2_journal_id?
+
+      target.cancel_operation_id = "WSOP-#{SecureRandom.hex(16)}"
+      if target.state == "queued" && !target.v2_claim_receipt_id?
+        # Under the same lock as grant issuance, no start can have been authorized.
+        target.update!(state: "not_started")
+        append_event!(target, target.state)
+      else
+        target.save!
+      end
+      target
     end
   end
 
@@ -88,13 +117,15 @@ class RemoteAgentV2
   def self.commands(session, sent: [])
     with_session(session) do |agent|
       now = Time.current
-      candidates = executions_for(agent).where(state: "queued", v2_claim_conflict: false).where("v2_admit_before > ?", now).where.not(ref: sent)
+      executions = executions_for(agent)
+      cancels = cancellation_frames(executions, session, sent)
+      candidates = executions.where(state: "queued", v2_claim_conflict: false, cancel_operation_id: nil).where("v2_admit_before > ?", now).where.not(ref: sent)
       unoffered = candidates.where(v2_offered_at: nil)
       # Stage 3 had no claim handshake, so an offer without a journal ID can
       # never be replayed. A Stage 4 offer is bound before the socket sees it.
       candidates = session.v2_journal_id ? unoffered.or(candidates.where(v2_journal_id: session.v2_journal_id)) : unoffered
-      candidates
-        .includes(workspace: :remote_workspace_placement).order(:id).limit(BATCH_SIZE).map do |execution|
+      starts = candidates
+        .includes(workspace: :remote_workspace_placement).order(:id).limit(BATCH_SIZE - cancels.size).map do |execution|
           execution.update!(v2_offered_at: now, v2_journal_id: session.v2_journal_id) unless execution.v2_offered_at?
           frame = { "type" => "command", "kind" => "start_execution", "generation" => session.generation,
             "execution_id" => execution.ref, "command_id" => execution.remote_operation_id, "spec_hash" => execution.spec_hash,
@@ -103,6 +134,7 @@ class RemoteAgentV2
           frame["journal_id"] = session.v2_journal_id if session.v2_journal_id
           frame
         end
+      cancels + starts
     end
   end
 
@@ -121,6 +153,8 @@ class RemoteAgentV2
         execution.update!(v2_claim_conflict: true) unless execution.v2_claim_conflict?
         next ack.merge("disposition" => "conflict")
       end
+      next ack.merge("disposition" => "cancelled") if execution.cancel_operation_id? && %w[queued running not_started].include?(execution.state)
+
       # An in-flight duplicate receipt may arrive after the process report.
       next ack.merge("disposition" => "settled") unless execution.state == "queued"
 
@@ -156,9 +190,10 @@ class RemoteAgentV2
         next identity.merge("type" => "report_error", "code" => "revision_gap", "expected_revision" => expected)
       end
 
+      already_settled = execution.state == "not_started"
       apply_report!(execution, message)
       reports.create!(revision:, report_id: message["report_id"], received_generation: session.generation, evidence:)
-      append_event!(execution, execution.state, revision:)
+      append_event!(execution, execution.state, revision:) unless already_settled
       identity.merge("type" => "report_ack", "disposition" => "committed")
     end
   end
@@ -179,12 +214,13 @@ class RemoteAgentV2
       deliveries = %i[stdout stderr].map { |stream| execution.output_delivery(stream) }
       delivery = if deliveries.all?("complete")
         "complete"
-      elsif deliveries.include?("pending") && %w[queued running exited].include?(state)
+      elsif deliveries.include?("pending") && WorkspaceExecution::V2_OUTPUT_PENDING_STATES.include?(state)
         "pending"
       else
         "unavailable"
       end
       { state:, observation:, started_at: execution.started_at, finished_at: execution.finished_at, exit_code: execution.exit_code,
+        terminating_signal: execution.terminating_signal, stop_cause: report&.evidence&.fetch("stop_cause", nil),
         admission: admission_for(execution, state), revision: report&.revision, last_observed_at: report&.created_at,
         output:, output_delivery: delivery }
     end
@@ -277,6 +313,19 @@ class RemoteAgentV2
         remote_workspace_placements: { remote_agent_id: agent.id, executor: "native", state: "ready" }).where.not(remote_workspace_placements: { reporting_key: nil })
   end
 
+  def self.cancellation_frames(executions, session, sent)
+    return [] unless session.v2_journal_id
+
+    executions.where(state: %w[queued running], v2_journal_id: session.v2_journal_id)
+      .where.not(v2_claim_receipt_id: nil).where.not(cancel_operation_id: nil).where.not(cancel_operation_id: sent)
+      .includes(workspace: :remote_workspace_placement).order(:id).limit(BATCH_SIZE).map do |execution|
+        { "type" => "cancel_execution", "generation" => session.generation, "journal_id" => session.v2_journal_id,
+          "execution_id" => execution.ref, "command_id" => execution.remote_operation_id, "spec_hash" => execution.spec_hash,
+          "placement_id" => execution.workspace.remote_workspace_placement.reporting_key, "receipt_id" => execution.v2_claim_receipt_id,
+          "cancel_command_id" => execution.cancel_operation_id }
+      end
+  end
+
   def self.apply_report!(execution, report)
     event = report.fetch("event", nil)
     fields = report.keys - REPORT_KEYS
@@ -286,13 +335,22 @@ class RemoteAgentV2
 
       execution.update!(state: "running", started_at: parse_time(report["started_at"]))
     when "finished"
-      raise Invalid unless fields.sort == %w[exit_code finished_at output] && execution.state == "running" &&
+      raise Invalid unless (fields - %w[stop_cause terminating_signal]).sort == FINISHED_FIELDS && execution.state == "running" &&
         report["exit_code"].is_a?(Integer) && report["exit_code"].between?(-1, 2_147_483_647) && valid_output?(report["output"])
 
-      execution.update!(state: "exited", finished_at: parse_time(report["finished_at"]), exit_code: report["exit_code"])
+      signal = report["terminating_signal"]
+      raise Invalid if report.key?("terminating_signal") && (!signal.is_a?(String) || !/\ASIG[A-Z0-9]{1,16}\z/.match?(signal) || report["exit_code"] != -1)
+
+      cause = report["stop_cause"]
+      raise Invalid if report.key?("stop_cause") && !STOP_STATES.key?(cause)
+      raise Invalid if cause == "cancelled" && !execution.cancel_operation_id?
+
+      execution.update!(state: STOP_STATES.fetch(cause, "exited"), finished_at: parse_time(report["finished_at"]), exit_code: report["exit_code"], terminating_signal: signal)
     else
       allowed = event == "unknown" ? %w[queued running] : %w[queued]
+      allowed += [ "not_started" ] if event == "not_started" && execution.cancel_operation_id? && !execution.v2_claim_receipt_id?
       raise Invalid unless fields == [ "reason" ] && allowed.include?(execution.state) && NO_START_REASONS.fetch(event, []).include?(report["reason"])
+      raise Invalid if report["reason"] == "cancelled" && !execution.cancel_operation_id?
 
       execution.update!(state: event)
     end
@@ -320,5 +378,5 @@ class RemoteAgentV2
   end
 
   private_class_method :observation_for, :queued_state, :admission_for, :check_generation!, :assigned_execution!, :with_session,
-    :require_pilot!, :pilot_placement?, :executions_for, :apply_report!, :parse_time, :valid_output?, :append_event!
+    :require_pilot!, :pilot_placement?, :executions_for, :cancellation_frames, :apply_report!, :parse_time, :valid_output?, :append_event!
 end

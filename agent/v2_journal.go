@@ -20,6 +20,7 @@ import (
 const v2JournalLimit = 128
 
 var v2UUID = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+var v2Signal = regexp.MustCompile(`^SIG[A-Z0-9]{1,16}$`)
 
 type v2Command struct {
 	ExecutionID string    `json:"execution_id"`
@@ -31,18 +32,20 @@ type v2Command struct {
 }
 
 type v2Report struct {
-	ExecutionID string              `json:"execution_id"`
-	CommandID   string              `json:"start_command_id"`
-	PlacementID string              `json:"placement_id"`
-	SpecHash    string              `json:"spec_hash"`
-	ReportID    string              `json:"report_id"`
-	Revision    int                 `json:"revision"`
-	Event       string              `json:"event"`
-	StartedAt   *time.Time          `json:"started_at,omitempty"`
-	FinishedAt  *time.Time          `json:"finished_at,omitempty"`
-	ExitCode    *int                `json:"exit_code,omitempty"`
-	Output      map[string]v2Stream `json:"output,omitempty"`
-	Reason      string              `json:"reason,omitempty"`
+	ExecutionID       string              `json:"execution_id"`
+	CommandID         string              `json:"start_command_id"`
+	PlacementID       string              `json:"placement_id"`
+	SpecHash          string              `json:"spec_hash"`
+	ReportID          string              `json:"report_id"`
+	Revision          int                 `json:"revision"`
+	Event             string              `json:"event"`
+	StartedAt         *time.Time          `json:"started_at,omitempty"`
+	FinishedAt        *time.Time          `json:"finished_at,omitempty"`
+	ExitCode          *int                `json:"exit_code,omitempty"`
+	StopCause         string              `json:"stop_cause,omitempty"`
+	TerminatingSignal string              `json:"terminating_signal,omitempty"`
+	Output            map[string]v2Stream `json:"output,omitempty"`
+	Reason            string              `json:"reason,omitempty"`
 }
 
 type v2Entry struct {
@@ -178,7 +181,7 @@ func (entry v2Entry) valid(ref string) bool {
 	if entry.Command.ExecutionID != ref || entry.Acked < 0 || entry.Acked > len(entry.Reports) || len(entry.Reports) > 2 {
 		return false
 	}
-	if _, err := entry.Command.argv(); err != nil {
+	if _, err := entry.Command.spec(); err != nil {
 		return false
 	}
 	if entry.ReceiptID == "" && entry.SpawnIntent || entry.ReceiptID != "" && !v2UUID.MatchString(entry.ReceiptID) {
@@ -189,6 +192,9 @@ func (entry v2Entry) valid(ref string) bool {
 			report.PlacementID != entry.Command.PlacementID || report.SpecHash != entry.Command.SpecHash || !v2UUID.MatchString(report.ReportID) {
 			return false
 		}
+		if report.Event != "finished" && (report.StopCause != "" || report.TerminatingSignal != "") {
+			return false
+		}
 		switch report.Event {
 		case "started":
 			if i != 0 || report.StartedAt == nil || (entry.ReceiptID != "" && !entry.SpawnIntent) {
@@ -196,6 +202,14 @@ func (entry v2Entry) valid(ref string) bool {
 			}
 		case "finished":
 			if i != 1 || entry.Reports[0].Event != "started" || report.FinishedAt == nil || report.ExitCode == nil || len(report.Output) != 2 {
+				return false
+			}
+			switch report.StopCause {
+			case "", "cancelled", "timeout", "agent_shutdown":
+			default:
+				return false
+			}
+			if report.TerminatingSignal != "" && (*report.ExitCode != -1 || !v2Signal.MatchString(report.TerminatingSignal)) {
 				return false
 			}
 		case "unknown":
@@ -214,7 +228,7 @@ func (entry v2Entry) valid(ref string) bool {
 }
 
 func (j *v2Journal) claim(cmd v2Command) error {
-	if _, err := cmd.argv(); err != nil {
+	if _, err := cmd.spec(); err != nil {
 		return err
 	}
 	cmd.AdmitBefore = cmd.AdmitBefore.UTC()
@@ -253,6 +267,15 @@ func (j *v2Journal) claimUnattempted(claim v2Entry) bool {
 	defer j.mu.RUnlock()
 	entry := j.items[claim.Command.ExecutionID]
 	return entry.waitingForGrant() && entry.ReceiptID == claim.ReceiptID
+}
+
+func (j *v2Journal) claimForCancel(frame v2Frame) (v2Entry, bool) {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	entry := j.items[frame.ExecutionID]
+	cmd := entry.Command
+	return entry, entry.ReceiptID != "" && entry.ReceiptID == frame.ReceiptID && !entry.terminal() &&
+		cmd.CommandID == frame.CommandID && cmd.PlacementID == frame.PlacementID && cmd.SpecHash == frame.SpecHash
 }
 
 func (j *v2Journal) beginSpawn(claim v2Entry) (bool, error) {

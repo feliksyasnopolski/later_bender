@@ -14,7 +14,9 @@ class RemoteAgentV2Output
       identity = frame.slice(*IDENTITY).merge("type" => "output_ack", "part" => frame.fetch("type"))
       bytes = execution.public_send("#{stream}_data").to_s.b
       receipt = execution.v2_output_receipts[stream]
-      manifest = execution.remote_execution_reports.order(revision: :desc).first&.evidence&.dig("output", stream) if execution.state == "exited"
+      if WorkspaceExecution::V2_FINISHED_STATES.include?(execution.state)
+        manifest = execution.remote_execution_reports.order(revision: :desc).first&.evidence&.dig("output", stream)
+      end
       if frame["type"] == "output_chunk"
         append(execution, frame, identity, stream, bytes, receipt, manifest)
       else

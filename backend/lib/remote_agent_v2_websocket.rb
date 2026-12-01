@@ -166,7 +166,7 @@ class RemoteAgentV2Websocket
         when :commands
           database { RemoteAgentV2.commands(@session, sent:) }.each do |command|
             @responses.push(command, true)
-            sent << command.fetch("execution_id")
+            sent << command.fetch("cancel_command_id") { command.fetch("execution_id") }
           end
         when :heartbeat
           database { RemoteAgentV2.heartbeat!(@session) }

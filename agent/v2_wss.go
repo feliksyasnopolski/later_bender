@@ -32,6 +32,7 @@ type v2Frame struct {
 	ServerTime   time.Time `json:"server_time"`
 	JournalID    string    `json:"journal_id"`
 	ReceiptID    string    `json:"receipt_id"`
+	CancelID     string    `json:"cancel_command_id"`
 	AuthorizedAt time.Time `json:"authorized_at"`
 	ReportID     string    `json:"report_id"`
 	Revision     int       `json:"revision"`
@@ -43,7 +44,7 @@ type v2ProtocolError struct{ reason string }
 
 func (e v2ProtocolError) Error() string { return e.reason }
 
-func runV2(ctx context.Context, client *Client, store Store, identity *Identity) error {
+func runV2(ctx context.Context, client *Client, store Store, identity *Identity) (result error) {
 	journal, err := openV2Journal(store)
 	if err != nil {
 		return err
@@ -51,19 +52,36 @@ func runV2(ctx context.Context, client *Client, store Store, identity *Identity)
 	defer journal.lock.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	commands := make(chan v2Command, 8)
-	grants := make(chan v2Offer, 8)
 	acks := make(chan v2Report, 1)
 	failure := make(chan error, 1)
+	fail := func(err error) {
+		select {
+		case failure <- err:
+		default:
+		}
+		cancel()
+	}
+	supervisor := newV2Supervisor(ctx, journal, fail)
 	var workers sync.WaitGroup
-	workers.Add(3)
-	go v2Worker(ctx, &workers, commands, journal.claim, failure, cancel)
-	go v2Worker(ctx, &workers, grants, func(offer v2Offer) error { return journal.execute(ctx, offer) }, failure, cancel)
-	go v2Worker(ctx, &workers, acks, journal.acknowledge, failure, cancel)
-	defer func() { cancel(); workers.Wait() }()
+	workers.Add(2)
+	go v2Worker(ctx, &workers, commands, journal.claim, fail)
+	go v2Worker(ctx, &workers, acks, journal.acknowledge, fail)
+	defer func() {
+		cancel()
+		workers.Wait()
+		supervisor.workers.Wait()
+		select {
+		case err := <-failure:
+			if result == nil || errors.Is(result, context.Canceled) {
+				result = err
+			}
+		default:
+		}
+	}()
 
 	for ctx.Err() == nil {
 		if _, err := authenticate(ctx, client, identity); err == nil {
-			err = connectV2(ctx, client, journal, commands, grants, acks)
+			err = connectV2(ctx, client, journal, commands, supervisor, acks)
 			var invalid v2ProtocolError
 			if errors.As(err, &invalid) {
 				return invalid
@@ -74,15 +92,10 @@ func runV2(ctx context.Context, client *Client, store Store, identity *Identity)
 		}
 		_ = waitBackoff(ctx, 2*time.Second)
 	}
-	select {
-	case err := <-failure:
-		return err
-	default:
-		return ctx.Err()
-	}
+	return ctx.Err()
 }
 
-func v2Worker[T any](ctx context.Context, workers *sync.WaitGroup, input <-chan T, perform func(T) error, failure chan<- error, cancel context.CancelFunc) {
+func v2Worker[T any](ctx context.Context, workers *sync.WaitGroup, input <-chan T, perform func(T) error, fail func(error)) {
 	defer workers.Done()
 	for ctx.Err() == nil {
 		select {
@@ -90,18 +103,14 @@ func v2Worker[T any](ctx context.Context, workers *sync.WaitGroup, input <-chan 
 			return
 		case item := <-input:
 			if err := perform(item); err != nil {
-				select {
-				case failure <- err:
-				default:
-				}
-				cancel()
+				fail(err)
 				return
 			}
 		}
 	}
 }
 
-func connectV2(ctx context.Context, client *Client, journal *v2Journal, commands chan<- v2Command, grants chan<- v2Offer, acks chan<- v2Report) error {
+func connectV2(ctx context.Context, client *Client, journal *v2Journal, commands chan<- v2Command, supervisor *v2Supervisor, acks chan<- v2Report) error {
 	dialAt := time.Now()
 	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second, Subprotocols: []string{v2Protocol}}
 	url := strings.TrimSuffix(websocketURL(client.Base), "/api/remote-agent/stream") + v2Path
@@ -155,10 +164,10 @@ func connectV2(ctx context.Context, client *Client, journal *v2Journal, commands
 			return v2ProtocolError{"v2 journal admission was not negotiated"}
 		}
 	}
-	return exchangeV2(socket, conn, journal, commands, grants, acks, ready, dialAt, frames)
+	return exchangeV2(socket, conn, journal, commands, supervisor, acks, ready, dialAt, frames)
 }
 
-func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal, commands chan<- v2Command, grants chan<- v2Offer, acks chan<- v2Report, ready v2Frame, dialAt time.Time, frames <-chan v2Frame) error {
+func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal, commands chan<- v2Command, supervisor *v2Supervisor, acks chan<- v2Report, ready v2Frame, dialAt time.Time, frames <-chan v2Frame) error {
 	var outputSends chan v2OutputPiece
 	var outputReplies chan v2Frame
 	var outputErrors chan error
@@ -259,23 +268,24 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 				if claim.ReceiptID == "" || frame.ReceiptID != claim.ReceiptID || frame.ExecutionID != claim.Command.ExecutionID || frame.CommandID != claim.Command.CommandID {
 					continue
 				}
-				if !journal.claimUnattempted(claim) {
-					// An older grant can resolve locally while this receipt is in
-					// flight. A late reply cannot make that claim retryable.
-					sentClaims[claim.Command.ExecutionID] = true
-					claim = v2Entry{}
-					continue
+				sentClaims[claim.Command.ExecutionID] = true
+				if frame.Disposition == "cancelled" {
+					supervisor.queue(v2Offer{claim: claim}, true)
+				} else if journal.claimUnattempted(claim) {
+					// An older grant can resolve while this receipt is in flight.
+					// A late reply cannot make an attempted claim retryable.
+					offer, err := admissionFromACK(socket, claim, frame, ready.ServerTime, dialAt)
+					if err != nil {
+						return err
+					}
+					supervisor.queue(offer, false)
 				}
-				offer, err := admissionFromACK(socket, claim, frame, ready.ServerTime, dialAt)
-				if err != nil {
-					return err
-				}
-				select {
-				case grants <- offer:
-					sentClaims[claim.Command.ExecutionID] = true
-					claim = v2Entry{}
-				default:
-					return errors.New("v2 admission queue full; reconnect to reconcile")
+				claim = v2Entry{}
+			case "cancel_execution":
+				if frame.JournalID == journal.id && wssOperationID.MatchString(frame.CancelID) {
+					if target, ok := journal.claimForCancel(frame); ok {
+						supervisor.queue(v2Offer{claim: target}, true)
+					}
 				}
 			case "report_ack":
 				if !ackQueued && frame.Disposition == "committed" && pending.ReportID != "" &&

@@ -141,10 +141,10 @@ func TestV2DisconnectedPreflightCanRetryButExpiryIsDefinitive(t *testing.T) {
 	claim, _ := journal.nextClaim(nil)
 	socket, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := journal.execute(context.Background(), v2Offer{claim: claim, socket: socket}); err != nil || !journal.claimUnattempted(claim) {
+	if err := journal.execute(context.Background(), v2Offer{claim: claim, socket: socket}, nil); err != nil || !journal.claimUnattempted(claim) {
 		t.Fatalf("pre-spawn disconnect discarded retryable claim: %v", err)
 	}
-	if err := journal.execute(context.Background(), v2Offer{claim: claim, socket: context.Background(), expired: true}); err != nil {
+	if err := journal.execute(context.Background(), v2Offer{claim: claim, socket: context.Background(), expired: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	report, ok := journal.nextReport()
