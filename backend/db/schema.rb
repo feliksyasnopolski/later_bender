@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_21_190000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_01_090000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -266,6 +266,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_21_190000) do
     t.bigint "remote_agent_id", null: false
     t.string "token_digest", null: false
     t.datetime "updated_at", null: false
+    t.datetime "v2_connected_at"
     t.index ["remote_agent_id", "disconnected_at"], name: "idx_on_remote_agent_id_disconnected_at_1cc0276ba4"
     t.index ["remote_agent_id"], name: "index_remote_agent_sessions_on_remote_agent_id"
     t.index ["token_digest"], name: "index_remote_agent_sessions_on_token_digest", unique: true
@@ -287,9 +288,21 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_21_190000) do
     t.jsonb "supported_executors", default: [], null: false
     t.datetime "updated_at", null: false
     t.bigint "user_id", null: false
+    t.boolean "execution_reporting_v2", default: false, null: false
     t.index ["user_id", "public_number"], name: "index_remote_agents_on_user_id_and_public_number", unique: true
     t.index ["user_id", "ref"], name: "index_remote_agents_on_user_id_and_ref", unique: true
     t.index ["user_id"], name: "index_remote_agents_on_user_id"
+  end
+
+  create_table "remote_execution_reports", force: :cascade do |t|
+    t.bigint "workspace_execution_id", null: false
+    t.uuid "report_id", null: false
+    t.integer "revision", null: false
+    t.bigint "received_generation", null: false
+    t.jsonb "evidence", null: false
+    t.datetime "created_at", null: false
+    t.index ["workspace_execution_id", "report_id"], name: "idx_on_workspace_execution_id_report_id_18c65b112f", unique: true
+    t.index ["workspace_execution_id", "revision"], name: "idx_on_workspace_execution_id_revision_59a7586d6d", unique: true
   end
 
   create_table "remote_workspace_operations", force: :cascade do |t|
@@ -324,9 +337,11 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_21_190000) do
     t.string "state", default: "pending", null: false
     t.datetime "updated_at", null: false
     t.bigint "workspace_id", null: false
+    t.uuid "reporting_key"
     t.index ["operation_id"], name: "index_remote_workspace_placements_on_operation_id", unique: true
     t.index ["remote_agent_id", "state"], name: "index_remote_workspace_placements_on_remote_agent_id_and_state"
     t.index ["remote_agent_id"], name: "index_remote_workspace_placements_on_remote_agent_id"
+    t.index ["reporting_key"], name: "index_remote_workspace_placements_on_reporting_key", unique: true
     t.index ["workspace_id"], name: "index_remote_workspace_placements_on_workspace_id", unique: true
   end
 
@@ -475,7 +490,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_21_190000) do
     t.text "secret_env_snapshot"
     t.integer "sequence", null: false
     t.string "spec_hash"
-    t.datetime "started_at", null: false
+    t.datetime "started_at"
     t.string "state", default: "running", null: false
     t.binary "stderr_data"
     t.string "stderr_handle", null: false
@@ -486,6 +501,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_21_190000) do
     t.bigint "workspace_id", null: false
     t.datetime "remote_start_accepted_at"
     t.datetime "remote_next_poll_at"
+    t.datetime "v2_admit_before"
+    t.datetime "v2_offered_at"
     t.index ["cancel_operation_id"], name: "index_workspace_executions_on_cancel_operation_id", unique: true
     t.index ["ref"], name: "index_workspace_executions_on_ref", unique: true
     t.index ["remote_operation_id"], name: "index_workspace_executions_on_remote_operation_id", unique: true
@@ -515,6 +532,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_21_190000) do
     t.datetime "updated_at", null: false
     t.bigint "user_id", null: false
     t.string "workspace_root", default: "/workspace", null: false
+    t.integer "remote_protocol_version", default: 1, null: false
     t.index ["legacy_ref"], name: "index_workspaces_on_legacy_ref"
     t.index ["user_id", "public_number"], name: "index_workspaces_on_user_id_and_public_number", unique: true
     t.index ["user_id", "ref"], name: "index_workspaces_on_user_id_and_ref", unique: true
@@ -546,6 +564,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_21_190000) do
   add_foreign_key "remote_agent_enrollment_tokens", "users"
   add_foreign_key "remote_agent_sessions", "remote_agents"
   add_foreign_key "remote_agents", "users"
+  add_foreign_key "remote_execution_reports", "workspace_executions", on_delete: :cascade
   add_foreign_key "remote_workspace_operations", "workspaces"
   add_foreign_key "remote_workspace_placements", "remote_agents"
   add_foreign_key "remote_workspace_placements", "workspaces"

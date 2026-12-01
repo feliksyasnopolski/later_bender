@@ -227,6 +227,19 @@ type railsFixtureTokens struct {
 
 func startRailsWSSFixture(t *testing.T, ctx context.Context, root string) (*http.Transport, railsFixtureTokens, string) {
 	t.Helper()
+	fixture := newRailsWSSFixture(t, ctx, root)
+	transport, log := fixture.startPuma(t, ctx, "rails")
+	return transport, fixture.tokens, log
+}
+
+type railsWSSFixture struct {
+	root, backend string
+	command       func(string, ...string) *exec.Cmd
+	tokens        railsFixtureTokens
+}
+
+func newRailsWSSFixture(t *testing.T, ctx context.Context, root string) railsWSSFixture {
+	t.Helper()
 	pgData := filepath.Join(root, "pgdata")
 	runFixtureCommand(t, exec.CommandContext(ctx, "initdb", "-D", pgData, "-A", "trust", "-U", "postgres", "--encoding=UTF8", "--locale=C"))
 	startFixtureProcess(t, root, "postgres", exec.Command("postgres", "-D", pgData, "-h", "", "-k", root, "-p", "5432", "-c", "logging_collector=off"))
@@ -262,13 +275,18 @@ File.write(ENV.fetch("LB_WSS_FIXTURE_TOKENS"), JSON.generate(api_token:, enrollm
 	if err := json.Unmarshal(tokenData, &tokens); err != nil {
 		t.Fatal(err)
 	}
-	pumaSocket := filepath.Join(root, "rails.sock")
-	rackup := filepath.Join(root, "config.ru")
-	config := fmt.Sprintf("require %q\nRails.logger = ActiveSupport::Logger.new($stdout)\nRails.logger.level = Logger::INFO\nrun Rails.application\n", filepath.Join(backend, "config/environment"))
+	return railsWSSFixture{root: root, backend: backend, command: command, tokens: tokens}
+}
+
+func (fixture railsWSSFixture) startPuma(t *testing.T, ctx context.Context, name string) (*http.Transport, string) {
+	t.Helper()
+	pumaSocket := filepath.Join(fixture.root, name+".sock")
+	rackup := filepath.Join(fixture.root, name+".ru")
+	config := fmt.Sprintf("require %q\nRails.logger = ActiveSupport::Logger.new($stdout)\nRails.logger.level = Logger::INFO\nrun Rails.application\n", filepath.Join(fixture.backend, "config/environment"))
 	if err := os.WriteFile(rackup, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
-	railsLog := startFixtureProcess(t, root, "rails", command("bundle", "exec", "puma", "-C", "-", "-b", "unix://"+pumaSocket, rackup))
+	railsLog := startFixtureProcess(t, fixture.root, name, fixture.command("bundle", "exec", "puma", "-C", "-", "-b", "unix://"+pumaSocket, rackup))
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", pumaSocket)
 	}}
@@ -283,7 +301,7 @@ File.write(ENV.fetch("LB_WSS_FIXTURE_TOKENS"), JSON.generate(api_token:, enrollm
 		response.Body.Close()
 		return response.StatusCode == http.StatusOK
 	})
-	return transport, tokens, railsLog
+	return transport, railsLog
 }
 
 type railsFixtureAPI struct {
@@ -323,6 +341,12 @@ func runFixtureCommand(t *testing.T, cmd *exec.Cmd) {
 
 func startFixtureProcess(t *testing.T, root, name string, cmd *exec.Cmd) string {
 	t.Helper()
+	path, _ := startControlledFixtureProcess(t, root, name, cmd)
+	return path
+}
+
+func startControlledFixtureProcess(t *testing.T, root, name string, cmd *exec.Cmd) (string, <-chan struct{}) {
+	t.Helper()
 	path := filepath.Join(root, name+".log")
 	logFile, err := os.Create(path)
 	if err != nil {
@@ -333,8 +357,8 @@ func startFixtureProcess(t *testing.T, root, name string, cmd *exec.Cmd) string 
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
 	t.Cleanup(func() {
 		_ = cmd.Process.Signal(os.Interrupt)
 		select {
@@ -348,7 +372,7 @@ func startFixtureProcess(t *testing.T, root, name string, cmd *exec.Cmd) string 
 			t.Logf("%s fixture log:\n%s", name, output)
 		}
 	})
-	return path
+	return path, done
 }
 
 func fixtureWait(t *testing.T, ctx context.Context, description string, condition func() bool) {

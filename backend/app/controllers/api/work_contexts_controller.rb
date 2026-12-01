@@ -94,7 +94,7 @@ module Api
 
     def execution_select
       payload = request_payload
-      workspace = current_user.workspaces.find_by_public_ref(payload.fetch("workspace"))
+      workspace = current_user.workspaces.legacy.find_by_public_ref(payload.fetch("workspace"))
       raise ActiveRecord::RecordNotFound unless workspace && workspace.state == "ready"
 
       selected_context = nil
@@ -113,7 +113,7 @@ module Api
 
     def execution_foreground
       payload = request_payload
-      execution = current_user.workspaces.joins(:workspace_executions).merge(WorkspaceExecution.where(ref: payload.fetch("execution"))).first!.workspace_executions.find_by!(ref: payload.fetch("execution"))
+      execution = current_user.workspaces.legacy.joins(:workspace_executions).merge(WorkspaceExecution.where(ref: payload.fetch("execution"))).first!.workspace_executions.find_by!(ref: payload.fetch("execution"))
       context = nil
       with_context_for_request(payload["context_id"], conversation_key: payload["conversation_key"]) do |selected|
         raise ArgumentError, "execution belongs to a different selected Workspace" unless execution.workspace.ref == selected.execution_workspace_ref

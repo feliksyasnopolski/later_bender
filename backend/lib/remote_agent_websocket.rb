@@ -22,7 +22,7 @@ class RemoteAgentWebsocket
     return @app.call(env) unless env["PATH_INFO"] == PATH && WebSocket::Driver.websocket?(env)
     token = env["HTTP_AUTHORIZATION"].to_s.delete_prefix("Bearer ")
     session = RemoteAgentSession.authenticate(token)
-    return [ 401, { "content-type" => "application/json", "content-length" => "0" }, [] ] unless session
+    return [ 401, { "content-type" => "application/json", "content-length" => "0" }, [] ] unless session && !session.remote_agent.execution_reporting_v2?
 
     RemoteAgentWebsocket::Connection.new(env, session).run
     [ -1, {}, [] ]

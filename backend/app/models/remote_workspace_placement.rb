@@ -2,6 +2,8 @@ class RemoteWorkspacePlacement < ApplicationRecord
   belongs_to :workspace
   belongs_to :remote_agent
 
+  scope :legacy, -> { joins(:workspace).merge(Workspace.legacy) }
+
   STATES = %w[pending preparing ready failed cleanup_pending destroyed].freeze
   EXECUTORS = %w[native docker].freeze
 

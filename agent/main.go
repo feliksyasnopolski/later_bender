@@ -1786,6 +1786,7 @@ func main() {
 	state := fs.String("state", defaultState(), "Agent state directory")
 	name := fs.String("name", "Later Bender Agent", "Agent name")
 	token := fs.String("token", "", "one-use enrollment token")
+	protocol := fs.String("protocol", "v1", "control protocol for run (v1 or v2)")
 	_ = fs.Parse(os.Args[2:])
 	c := &Client{Base: strings.TrimRight(*server, "/"), HTTP: &http.Client{Timeout: 20 * time.Second}}
 	s := Store{Dir: *state}
@@ -1808,7 +1809,15 @@ func main() {
 	if id.ServerURL != c.Base {
 		log.Fatalf("state belongs to server %s", id.ServerURL)
 	}
-	if err := run(ctx, c, s, id); err != nil && !errors.Is(err, context.Canceled) {
+	switch *protocol {
+	case "v1":
+		err = run(ctx, c, s, id)
+	case "v2":
+		err = runV2(ctx, c, s, id)
+	default:
+		log.Fatal("unknown control protocol")
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}
 }

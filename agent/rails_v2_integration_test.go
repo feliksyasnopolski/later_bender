@@ -1,0 +1,256 @@
+//go:build rails_integration && linux
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+func TestRailsV2DurableReport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	binary := filepath.Join(root, "agent")
+	runFixtureCommand(t, exec.CommandContext(ctx, "go", "build", "-o", binary, "."))
+	fixture := newRailsWSSFixture(t, ctx, root)
+	first, _ := fixture.startPuma(t, ctx, "rails-a")
+	second, _ := fixture.startPuma(t, ctx, "rails-b")
+	fault := &v2LostACK{
+		ready: make(chan struct{}, 1), lost: make(chan v2Frame, 1),
+		reports: make(chan map[string]any, 4), replayACK: make(chan v2Frame, 1), started: make(chan struct{}, 1),
+	}
+	proxy := httptest.NewServer(fault.proxy(first, second))
+	t.Cleanup(proxy.Close)
+	state := filepath.Join(root, "agent-state")
+	runFixtureCommand(t, exec.CommandContext(ctx, binary, "enroll", "-server", proxy.URL, "-state", state, "-token", fixture.tokens.EnrollmentToken))
+	fixtureEval(t, fixture, `RemoteAgentV2.enable!(RemoteAgent.find_by!(ref: "RA-1")); puts "{}"`)
+
+	firstAgent := exec.Command(binary, "run", "-protocol", "v2", "-server", proxy.URL, "-state", state)
+	firstLog, exited := startControlledFixtureProcess(t, root, "agent-a", firstAgent)
+	receiveFixtureEvent(t, ctx, fault.ready)
+	submission := fixtureEval(t, fixture, `
+placement = RemoteAgentV2.provision!(RemoteAgent.find_by!(ref: "RA-1"))
+execution = RemoteAgentV2.submit!(placement, argv: ["/bin/sh", "-c", "printf 'run\n' >> runs; while [ ! -f release ]; do sleep 0.05; done; printf 'durable-output-proof'"])
+puts JSON.generate(ref: execution.ref, workspace: placement.workspace.ref, placement: placement.reporting_key, state: execution.state, started_at: execution.started_at)
+`)
+	if submission["state"] != "queued" || submission["started_at"] != nil {
+		t.Fatal("submission claimed spawn before evidence")
+	}
+	ref := stringValue(submission["ref"])
+	receiveFixtureEvent(t, ctx, fault.started)
+	workspace := filepath.Join(state, "v2", "workspaces", stringValue(submission["placement"]))
+	if err := os.WriteFile(filepath.Join(workspace, "release"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	original := receiveFixtureEvent(t, ctx, fault.reports)
+	lost := receiveFixtureEvent(t, ctx, fault.lost)
+	if lost.Revision != 2 || lost.ExecutionID != ref || lost.ReportID != original["report_id"] || lost.Disposition != "committed" {
+		t.Fatal("fault did not capture the exact post-commit terminal ACK")
+	}
+	fixtureWait(t, ctx, "agent processing the stale ACK", func() bool {
+		log, _ := os.ReadFile(firstLog)
+		return bytes.Contains(log, []byte("event=ack_ignored generation=1 revision=1"))
+	})
+	// This is an actual process death, after the first Rails instance committed
+	// but before the agent was allowed to read the terminal ACK.
+	if err := firstAgent.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	receiveFixtureEvent(t, ctx, exited)
+	entryPath := filepath.Join(state, "v2", ref+".json")
+	entry := readV2FixtureEntry(t, entryPath)
+	if entry.Acked != 1 || len(entry.Reports) != 2 || entry.Reports[1].ReportID != lost.ReportID {
+		t.Fatal("terminal report was not durable and outstanding after process death")
+	}
+	assertV2Committed(t, fixture)
+
+	startFixtureProcess(t, root, "agent-b", exec.Command(binary, "run", "-protocol", "v2", "-server", proxy.URL, "-state", state))
+	replay := receiveFixtureEvent(t, ctx, fault.reports)
+	ack := receiveFixtureEvent(t, ctx, fault.replayACK)
+	if ack.ReportID != lost.ReportID || ack.Revision != lost.Revision || ack.ExecutionID != lost.ExecutionID || ack.Generation <= lost.Generation || ack.Disposition != lost.Disposition {
+		t.Fatal("the second Rails process did not return the same durable receipt in the new generation")
+	}
+	delete(original, "generation")
+	delete(replay, "generation")
+	if !reflect.DeepEqual(original, replay) {
+		t.Fatal("agent restart changed terminal report evidence")
+	}
+	fixtureWait(t, ctx, "durably retired terminal report", func() bool { return readV2FixtureEntry(t, entryPath).Acked == 2 })
+	assertV2Committed(t, fixture)
+	if fault.commandCount.Load() != 1 {
+		t.Fatalf("v2 sent %d commands; want one start and no polls", fault.commandCount.Load())
+	}
+	for path, expected := range map[string]string{filepath.Join(workspace, "runs"): "run\n", filepath.Join(state, "v2", ref+".stdout"): "durable-output-proof"} {
+		actual, err := os.ReadFile(path)
+		if err != nil || string(actual) != expected {
+			t.Fatalf("unexpected local evidence in %s: %v", filepath.Base(path), err)
+		}
+	}
+	api := railsFixtureAPI{base: proxy.URL, token: fixture.tokens.APIToken, client: &http.Client{Timeout: 5 * time.Second}}
+	if legacy := api.request(t, http.MethodGet, "/api/workspaces", ""); len(legacy["workspaces"].([]any)) != 0 {
+		t.Fatal("pilot workspace leaked into the legacy API")
+	}
+
+	t.Logf("terminal revision 2 survived agent death and was ACKed by a second Puma in generation %d", ack.Generation)
+}
+
+func fixtureEval(t *testing.T, fixture railsWSSFixture, code string) map[string]any {
+	t.Helper()
+	output, err := fixture.command("bundle", "exec", "rails", "runner", code).CombinedOutput()
+	if err != nil {
+		t.Fatalf("Rails fixture: %v\n%s", err, output)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(output, &result); err != nil {
+		t.Fatalf("Rails fixture JSON: %v\n%s", err, output)
+	}
+	return result
+}
+
+func assertV2Committed(t *testing.T, fixture railsWSSFixture) {
+	t.Helper()
+	data := fixtureEval(t, fixture, `
+execution = WorkspaceExecution.sole
+events = execution.workspace.workspace_events.order(:sequence).map { |event| event.payload.fetch("state") }
+puts JSON.generate(projection: RemoteAgentV2.projection(execution), revisions: execution.remote_execution_reports.order(:revision).pluck(:revision), events:)
+`)
+	view := mapValue(data["projection"])
+	if view["state"] != "exited" || view["exit_code"] != float64(0) || view["started_at"] == nil || view["finished_at"] == nil || view["output_delivery"] != "pending" {
+		t.Fatalf("unexpected terminal projection: %v", view)
+	}
+	manifest := mapValue(mapValue(view["output"])["stdout"])
+	if manifest["retained_bytes"] != float64(len("durable-output-proof")) || manifest["capture_failed"] != false {
+		t.Fatal("invalid retained-output manifest")
+	}
+	if !reflect.DeepEqual(data["revisions"], []any{float64(1), float64(2)}) || !reflect.DeepEqual(data["events"], []any{"queued", "running", "exited"}) {
+		t.Fatalf("unexpected transcript or receipts: %v", data)
+	}
+}
+
+func readV2FixtureEntry(t *testing.T, path string) v2Entry {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry v2Entry
+	if err := json.Unmarshal(data, &entry); err != nil {
+		t.Fatal(err)
+	}
+	return entry
+}
+
+type v2LostACK struct {
+	connections, commandCount atomic.Int32
+	ready, started            chan struct{}
+	reports                   chan map[string]any
+	lost, replayACK           chan v2Frame
+}
+
+func (fault *v2LostACK) proxy(first, second *http.Transport) http.Handler {
+	forward := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: "localhost"})
+	forward.Transport = first
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != v2Path {
+			forward.ServeHTTP(w, r)
+			return
+		}
+		number := fault.connections.Add(1)
+		server := first
+		if number > 1 {
+			server = second
+		}
+		dialer := websocket.Dialer{NetDialContext: server.DialContext, HandshakeTimeout: 5 * time.Second, Subprotocols: websocket.Subprotocols(r)}
+		upstream, _, err := dialer.DialContext(r.Context(), "ws://localhost"+v2Path, http.Header{"Authorization": r.Header.Values("Authorization")})
+		if err != nil {
+			http.Error(w, "fixture could not negotiate v2", http.StatusBadGateway)
+			return
+		}
+		defer upstream.Close()
+		upgrader := websocket.Upgrader{Subprotocols: []string{upstream.Subprotocol()}}
+		client, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer client.Close()
+		upstream.SetPingHandler(func(data string) error {
+			return client.WriteControl(websocket.PingMessage, []byte(data), time.Now().Add(time.Second))
+		})
+		client.SetPongHandler(func(data string) error {
+			return upstream.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
+		})
+		go fault.forwardReports(client, upstream)
+		fault.forwardFrames(upstream, client, number)
+	})
+}
+
+func (fault *v2LostACK) forwardReports(client, upstream *websocket.Conn) {
+	defer upstream.Close()
+	for {
+		kind, data, err := client.ReadMessage()
+		if err != nil {
+			return
+		}
+		var report map[string]any
+		if json.Unmarshal(data, &report) != nil || bytes.Contains(data, []byte("durable-output-proof")) || bytes.Contains(data, []byte("base64")) {
+			return
+		}
+		if report["event"] == "finished" {
+			fault.reports <- report
+		}
+		if upstream.WriteMessage(kind, data) != nil {
+			return
+		}
+	}
+}
+
+func (fault *v2LostACK) forwardFrames(upstream, client *websocket.Conn, connection int32) {
+	var staleACK []byte
+	for {
+		kind, data, err := upstream.ReadMessage()
+		if err != nil {
+			return
+		}
+		var frame v2Frame
+		if json.Unmarshal(data, &frame) != nil {
+			return
+		}
+		if frame.Type == "command" {
+			fault.commandCount.Add(1)
+		}
+		if connection == 1 && frame.Type == "report_ack" && frame.Revision == 2 {
+			// An earlier ACK must not retire the newer in-flight report.
+			_ = client.WriteMessage(kind, staleACK)
+			fault.lost <- frame
+			continue
+		}
+		if client.WriteMessage(kind, data) != nil {
+			return
+		}
+		if connection == 1 && frame.Type == "ready" {
+			fault.ready <- struct{}{}
+		}
+		if frame.Type == "report_ack" && frame.Revision == 1 && connection == 1 {
+			staleACK = data
+			fault.started <- struct{}{}
+		}
+		if connection == 2 && frame.Type == "report_ack" && frame.Revision == 2 {
+			fault.replayACK <- frame
+		}
+	}
+}

@@ -76,10 +76,10 @@ module Api
     end
 
     def operations
-      operations = @session.remote_agent.remote_workspace_placements
+      operations = @session.remote_agent.remote_workspace_placements.legacy
         .where(state: %w[pending preparing]).includes(:workspace).order(:created_at)
       operations.each { |placement| placement.update!(state: "preparing") if placement.state == "pending" }
-      executions = WorkspaceExecution.joins(workspace: :remote_workspace_placement)
+      executions = WorkspaceExecution.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy)
         .where(remote_workspace_placements: { remote_agent_id: @session.remote_agent.id }, state: "running")
         .where("workspace_executions.remote_start_accepted_at IS NULL OR workspace_executions.remote_next_poll_at IS NULL OR workspace_executions.remote_next_poll_at <= ?", Time.current)
         .includes(workspace: :remote_workspace_placement).order(:created_at)
@@ -94,7 +94,7 @@ module Api
           placement.execution_payload(execution)
         end
       end
-      data_operations = RemoteWorkspaceOperation.joins(workspace: :remote_workspace_placement)
+      data_operations = RemoteWorkspaceOperation.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy)
         .where(remote_workspace_placements: { remote_agent_id: @session.remote_agent.id }, state: %w[pending running]).includes(:workspace).order(:created_at)
       data_operations.each { |operation| operation.update!(state: "running") if operation.state == "pending" }
       render json: { operations: operations.map(&:prepare_payload) + data_operations.map { |operation| { "type" => operation.kind, "workspace" => operation.workspace.ref, "operation_id" => operation.operation_id, "spec_hash" => operation.spec_hash, "spec" => operation.spec } } + execution_operations }
@@ -102,7 +102,7 @@ module Api
 
     def operation_result
       payload = request_payload
-      remote_operation = RemoteWorkspaceOperation.joins(workspace: :remote_workspace_placement).where(operation_id: params[:operation_id], remote_workspace_placements: { remote_agent_id: @session.remote_agent.id }).first
+      remote_operation = RemoteWorkspaceOperation.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy).where(operation_id: params[:operation_id], remote_workspace_placements: { remote_agent_id: @session.remote_agent.id }).first
       if remote_operation
         raise ArgumentError unless payload.fetch("operation_id") == remote_operation.operation_id
         raise ArgumentError unless payload.fetch("workspace") == remote_operation.workspace.ref && payload.fetch("spec_hash") == remote_operation.spec_hash
@@ -112,7 +112,7 @@ module Api
         return render json: { operation_id: remote_operation.operation_id, workspace: remote_operation.workspace.ref, state: remote_operation.state }
       end
 
-      placement = @session.remote_agent.remote_workspace_placements.find_by!(operation_id: params[:operation_id])
+      placement = @session.remote_agent.remote_workspace_placements.legacy.find_by!(operation_id: params[:operation_id])
       raise ArgumentError unless payload.fetch("operation_id") == placement.operation_id
       raise ArgumentError unless payload.fetch("workspace") == placement.workspace.ref
       raise ArgumentError unless payload.fetch("spec_hash") == placement.spec_hash
@@ -144,7 +144,8 @@ module Api
       end
       render json: { operation_id: placement.operation_id, workspace: placement.workspace.ref, state: placement.state }
     rescue ActiveRecord::RecordNotFound
-      execution = WorkspaceExecution.joins(workspace: :remote_workspace_placement).where(remote_operation_id: params[:operation_id], remote_workspace_placements: { remote_agent_id: @session.remote_agent.id }).first || WorkspaceExecution.joins(workspace: :remote_workspace_placement).where(cancel_operation_id: params[:operation_id], remote_workspace_placements: { remote_agent_id: @session.remote_agent.id }).first
+      executions = WorkspaceExecution.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy).where(remote_workspace_placements: { remote_agent_id: @session.remote_agent.id })
+      execution = executions.find_by(remote_operation_id: params[:operation_id]) || executions.find_by(cancel_operation_id: params[:operation_id])
       raise unless execution
       payload = request_payload
       raise ArgumentError unless payload.fetch("operation_id") == params[:operation_id] && payload.fetch("workspace") == execution.workspace.ref && payload.fetch("execution") == execution.ref
@@ -158,7 +159,7 @@ module Api
     end
 
     def workspace_credentials
-      workspace = @session.remote_agent.user.workspaces.find_by!(ref: params[:workspace_ref])
+      workspace = @session.remote_agent.user.workspaces.legacy.find_by!(ref: params[:workspace_ref])
       raise ActiveRecord::RecordNotFound unless workspace.remote_workspace_placement&.remote_agent_id == @session.remote_agent.id
       if request.headers["X-Remote-Execution-Id"].present?
         execution = workspace.workspace_executions.find_by!(ref: request.headers["X-Remote-Execution-Id"])
@@ -169,7 +170,7 @@ module Api
     end
 
     def workspace_file_download
-      workspace = @session.remote_agent.user.workspaces.find_by!(ref: params[:workspace_ref])
+      workspace = @session.remote_agent.user.workspaces.legacy.find_by!(ref: params[:workspace_ref])
       raise ActiveRecord::RecordNotFound unless workspace.remote_workspace_placement&.remote_agent_id == @session.remote_agent.id
       operation = workspace.remote_workspace_operations.find_by!(operation_id: request.headers["X-Remote-Operation-Id"])
       raise ActiveRecord::RecordNotFound unless operation.kind == "put_file" && operation.spec["file"] == params[:file_ref]
@@ -179,7 +180,7 @@ module Api
     end
 
     def workspace_file_upload
-      workspace = @session.remote_agent.user.workspaces.find_by!(ref: params[:workspace_ref])
+      workspace = @session.remote_agent.user.workspaces.legacy.find_by!(ref: params[:workspace_ref])
       raise ActiveRecord::RecordNotFound unless workspace.remote_workspace_placement&.remote_agent_id == @session.remote_agent.id
       operation = workspace.remote_workspace_operations.find_by!(operation_id: request.headers["X-Remote-Operation-Id"])
       raise ActiveRecord::RecordNotFound unless operation.kind == "promote_file"
@@ -249,7 +250,7 @@ module Api
 
     def set_session
       @session = RemoteAgentSession.authenticate(request.headers["Authorization"].to_s.delete_prefix("Bearer "))
-      valid = @session&.remote_agent&.enabled? && @session.remote_agent.revoked_at.nil?
+      valid = @session&.remote_agent&.enabled? && @session.remote_agent.revoked_at.nil? && !@session.remote_agent.execution_reporting_v2?
       return if valid
 
       render json: { error: { code: "authentication_required", message: "Authenticated Agent session required" } }, status: :unauthorized

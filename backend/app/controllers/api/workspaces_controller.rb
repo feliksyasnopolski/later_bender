@@ -22,7 +22,7 @@ module Api
     end
 
     def index
-      scope = current_user.workspaces.where.not(state: "stopping").order(:created_at, :id)
+      scope = current_user.workspaces.legacy.where.not(state: "stopping").order(:created_at, :id)
       scope = scope.where(state: params[:state]) if params[:state].present?
       render json: { workspaces: scope.limit(params.fetch(:limit, 100).to_i.clamp(1, 100)).map { |w| summary(w) }, next_cursor: nil }
     end
@@ -237,7 +237,7 @@ module Api
     end
 
     def execution_by_ref
-      execution = current_user.workspaces.joins(:workspace_executions).merge(WorkspaceExecution.where(ref: params[:ref])).first!.workspace_executions.find_by!(ref: params[:ref])
+      execution = find_execution_by_ref
       @workspace = execution.workspace
       refresh_execution!(execution)
       render json: execution_json(execution)
@@ -406,7 +406,7 @@ module Api
       raise WorkspaceRunnerClient::Unavailable.new("Workspace file import integrity acknowledgement was invalid", code: "workspace_unavailable")
     end
 
-    def find_execution_by_ref = current_user.workspaces.joins(:workspace_executions).merge(WorkspaceExecution.where(ref: params[:ref])).first!.workspace_executions.find_by!(ref: params[:ref])
+    def find_execution_by_ref = current_user.workspaces.legacy.joins(:workspace_executions).merge(WorkspaceExecution.where(ref: params[:ref])).first!.workspace_executions.find_by!(ref: params[:ref])
     def find_file(ref)
       shorthand, number = ref.to_s.split("-F", 2)
       current_user.projects.where(shorthand: shorthand.to_s.upcase).joins(:stored_files).merge(StoredFile.where(number: number)).first!.stored_files.find_by!(number: number)
@@ -489,7 +489,7 @@ module Api
 
       @workspace.workspace_executions.where(state: "running").find_each { |execution| refresh_execution!(execution) }
     end
-    def set_workspace = @workspace = current_user.workspaces.find_by_public_ref(params[:ref] || params[:workspace_ref]) || raise(ActiveRecord::RecordNotFound)
+    def set_workspace = @workspace = current_user.workspaces.legacy.find_by_public_ref(params[:ref] || params[:workspace_ref]) || raise(ActiveRecord::RecordNotFound)
 
     def workspace_relative_path(path)
       path.to_s.delete_prefix("/workspace/")
@@ -502,7 +502,7 @@ module Api
 
     def create_remote_workspace(payload)
       agent = current_user.remote_agents.find_by(ref: payload.fetch("target"))
-      raise WorkspaceRunnerClient::Unavailable.new("Workspace target is not available: #{payload["target"]}", code: "target_not_found") unless agent&.enabled? && agent.revoked_at.nil?
+      raise WorkspaceRunnerClient::Unavailable.new("Workspace target is not available: #{payload["target"]}", code: "target_not_found") unless agent&.enabled? && agent.revoked_at.nil? && !agent.execution_reporting_v2?
       raise WorkspaceRunnerClient::Unavailable.new("Workspace target is offline", code: "workspace_unavailable") unless agent.online?
 
       executor = payload["executor"].presence || "native"
@@ -541,7 +541,11 @@ module Api
         validate_binding_conflicts!(bindings)
         workspace.update!(credential_bindings: bindings, credential_snapshot: JSON.generate(credentials.values.index_by(&:ref).transform_values { |credential| { "metadata" => credential.metadata, "secret" => credential.secret } }))
         spec["credential_bindings"] = bindings
-        placement = workspace.create_remote_workspace_placement!(remote_agent: agent, executor:, operation_id: "WSOP-#{SecureRandom.hex(16)}", spec_hash: Digest::SHA256.hexdigest(JSON.generate(spec)), spec:)
+        placement = agent.with_lock do
+          raise WorkspaceRunnerClient::Unavailable.new("Workspace target is not available", code: "target_not_found") if agent.execution_reporting_v2?
+
+          workspace.create_remote_workspace_placement!(remote_agent: agent, executor:, operation_id: "WSOP-#{SecureRandom.hex(16)}", spec_hash: Digest::SHA256.hexdigest(JSON.generate(spec)), spec:)
+        end
         workspace.append_event!("workspace_created", { "target" => agent.ref, "executor" => executor, "operation_id" => placement.operation_id })
       end
       wait_for_remote_workspace!(workspace)
@@ -590,7 +594,7 @@ module Api
     end
 
     def remote_agent_targets
-      current_user.remote_agents.where(enabled: true, revoked_at: nil).order(:public_number).map do |agent|
+      current_user.remote_agents.where(enabled: true, revoked_at: nil, execution_reporting_v2: false).order(:public_number).map do |agent|
         {
           ref: agent.ref,
           kind: "remote_agent",

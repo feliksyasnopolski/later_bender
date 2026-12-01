@@ -1,14 +1,14 @@
 class RemoteAgentTransport
   def self.operations(session)
     agent = current_agent!(session)
-    placements = agent.remote_workspace_placements
+    placements = agent.remote_workspace_placements.legacy
       .where(state: %w[pending preparing]).includes(:workspace).order(:created_at)
     placements.each { |placement| placement.update!(state: "preparing") if placement.state == "pending" }
-    executions = WorkspaceExecution.joins(workspace: :remote_workspace_placement)
+    executions = WorkspaceExecution.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy)
       .where(remote_workspace_placements: { remote_agent_id: agent.id }, state: "running")
       .where("workspace_executions.remote_start_accepted_at IS NULL OR workspace_executions.remote_next_poll_at IS NULL OR workspace_executions.remote_next_poll_at <= ?", Time.current)
       .includes(workspace: :remote_workspace_placement).order(:created_at)
-    data_operations = RemoteWorkspaceOperation.joins(workspace: :remote_workspace_placement)
+    data_operations = RemoteWorkspaceOperation.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy)
       .where(remote_workspace_placements: { remote_agent_id: agent.id }, state: %w[pending running]).includes(:workspace).order(:created_at)
     {
       "operations" => placements.map(&:prepare_payload) + data_operations.map { |operation|
@@ -38,7 +38,7 @@ class RemoteAgentTransport
     agent = current_agent!(session)
     raise ArgumentError unless payload.fetch("operation_id") == operation_id
 
-    placement = agent.remote_workspace_placements.find_by(operation_id:)
+    placement = agent.remote_workspace_placements.legacy.find_by(operation_id:)
     if placement
       raise ArgumentError unless payload.fetch("workspace") == placement.workspace.ref
       raise ArgumentError unless payload.fetch("spec_hash") == placement.spec_hash
@@ -46,7 +46,7 @@ class RemoteAgentTransport
       return { "operation_id" => operation_id, "workspace" => placement.workspace.ref, "state" => placement.state }
     end
 
-    remote_operation = RemoteWorkspaceOperation.joins(workspace: :remote_workspace_placement)
+    remote_operation = RemoteWorkspaceOperation.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy)
       .where(operation_id:, remote_workspace_placements: { remote_agent_id: agent.id }).first
     if remote_operation
       raise ArgumentError unless payload.fetch("workspace") == remote_operation.workspace.ref
@@ -57,10 +57,9 @@ class RemoteAgentTransport
       return { "operation_id" => operation_id, "workspace" => remote_operation.workspace.ref, "state" => remote_operation.state }
     end
 
-    execution = WorkspaceExecution.joins(workspace: :remote_workspace_placement)
-      .where(remote_operation_id: operation_id, remote_workspace_placements: { remote_agent_id: agent.id }).first ||
-      WorkspaceExecution.joins(workspace: :remote_workspace_placement)
-        .where(cancel_operation_id: operation_id, remote_workspace_placements: { remote_agent_id: agent.id }).first
+    executions = WorkspaceExecution.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy)
+      .where(remote_workspace_placements: { remote_agent_id: agent.id })
+    execution = executions.find_by(remote_operation_id: operation_id) || executions.find_by(cancel_operation_id: operation_id)
     raise ActiveRecord::RecordNotFound unless execution
     raise ArgumentError unless payload.fetch("workspace") == execution.workspace.ref
     raise ArgumentError unless payload.fetch("execution") == execution.ref
@@ -72,7 +71,7 @@ class RemoteAgentTransport
   def self.current_agent!(session)
     session.reload
     agent = session.remote_agent
-    raise SecurityError unless session.disconnected_at.nil? && agent.enabled? && agent.revoked_at.nil? && session.generation == agent.session_generation
+    raise SecurityError unless session.disconnected_at.nil? && agent.enabled? && agent.revoked_at.nil? && !agent.execution_reporting_v2? && session.generation == agent.session_generation
     agent
   end
 

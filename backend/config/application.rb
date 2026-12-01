@@ -1,5 +1,6 @@
 require_relative "boot"
 require_relative "../lib/remote_agent_websocket"
+require_relative "../lib/remote_agent_v2_websocket"
 
 require "rails"
 # Pick the frameworks you want:
@@ -29,6 +30,7 @@ module Backend
     # Common ones are `templates`, `generators`, or `middleware`, for example.
     config.autoload_lib(ignore: %w[assets tasks])
     config.middleware.insert_before 0, RemoteAgentWebsocket
+    config.middleware.insert_before 0, RemoteAgentV2Websocket
 
     # Configuration for the application, engines, and railties goes here.
     #
