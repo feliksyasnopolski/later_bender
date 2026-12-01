@@ -12,7 +12,8 @@ import (
 )
 
 func shellInvocation(command, root string, externalRoot bool) []string {
-	return []string{"/bin/bash", "-lc", nativeShellCommand(command, root, externalRoot)}
+	// The agent already captured the account's login environment at startup.
+	return []string{"/bin/bash", "--noprofile", "-lc", nativeShellCommand(command, root, externalRoot)}
 }
 
 func nativeShellCommand(command, root string, externalRoot bool) string {

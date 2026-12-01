@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,7 +93,7 @@ func openPinnedCwd(root, relative string, create int) (*os.File, error) {
 	return os.NewFile(uintptr(fd), "workspace cwd"), nil
 }
 
-func (spec v2ExecutionSpec) command(workspace string, cwd *os.File, external bool) *exec.Cmd {
+func (spec v2ExecutionSpec) command(workspace string, cwd *os.File, external bool, baseline map[string]string) *exec.Cmd {
 	var argv []string
 	if spec.Invocation.Kind == "shell" {
 		argv = shellInvocation(*spec.Invocation.Command, workspace, external)
@@ -101,19 +102,14 @@ func (spec v2ExecutionSpec) command(workspace string, cwd *os.File, external boo
 			argv = append(argv, nativeArgValue(arg, workspace, external))
 		}
 	}
-	const defaultPath = "/usr/bin:/bin"
-	env := []string{"PATH=" + defaultPath, "LANG=C"}
-	path := defaultPath
-	for key, value := range spec.Env {
-		env = append(env, key+"="+value)
-		if key == "PATH" {
-			path = value
-		}
-	}
+	environment := nativeDefaultEnvironment()
+	maps.Copy(environment, baseline)
+	maps.Copy(environment, spec.Env)
+	env := environmentEntries(environment)
 	dir := v2CommandDir(cwd)
 	executable := argv[0]
 	if !strings.ContainsRune(executable, '/') {
-		for _, entry := range filepath.SplitList(path) {
+		for _, entry := range filepath.SplitList(environment["PATH"]) {
 			candidate := filepath.Join(entry, executable)
 			var info unix.Stat_t
 			fd := int(cwd.Fd())

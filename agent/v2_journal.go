@@ -64,6 +64,8 @@ type v2Journal struct {
 	mu     sync.RWMutex // Held for in-memory publication, never for fsync.
 	items  map[string]v2Entry
 	ready  chan struct{}
+
+	loginEnvironment map[string]string // Startup snapshot, read-only after initialization.
 }
 
 func openV2Journal(store Store) (*v2Journal, error) {

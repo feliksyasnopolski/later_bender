@@ -198,7 +198,7 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan s
 			return j.append(ref, v2Report{Event: "failed_to_start", Reason: "credentials_unavailable"})
 		}
 	}
-	cmd := spec.command(workspace, cwd, prepared.ResourcePath != "")
+	cmd := spec.command(workspace, cwd, prepared.ResourcePath != "", j.loginEnvironment)
 	stdout, err := openV2Capture(filepath.Join(j.root, ref+".stdout"))
 	if err != nil {
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "capture_open_failed"})

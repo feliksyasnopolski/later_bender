@@ -48,7 +48,7 @@ func TestV2DarwinSpawnInheritsPinnedCwd(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec := v2ExecutionSpec{Invocation: &v2Invocation{Kind: "argv", Argv: []string{"marker"}}, Env: map[string]string{"PATH": "."}}
-	cmd := spec.command(workspace, cwd, false)
+	cmd := spec.command(workspace, cwd, false, nil)
 	var output bytes.Buffer
 	cmd.Stdout = &output
 	if err := v2WithSpawnCwd(cwd, func() error { return (&v2ProcessIO{}).start(cmd) }); err != nil {

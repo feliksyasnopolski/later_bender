@@ -58,6 +58,11 @@ func runAgent(ctx context.Context, client *Client, store Store, identity *Identi
 		return err
 	}
 	defer journal.lock.Close()
+	baseline, err := nativeLoginEnvironment(ctx)
+	if err != nil {
+		log.Printf("remote_agent event=login_environment_fallback reason=%v", err)
+	}
+	journal.loginEnvironment = baseline
 	ctx, cancel := context.WithCancel(ctx)
 	journal.client = client
 	operations := &workspaceOperations{ctx: ctx, client: client, journal: journal, jobs: make(map[string]*workspaceJob)}
