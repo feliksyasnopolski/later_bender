@@ -43,7 +43,7 @@ func (s *v2Supervisor) updateWork() string {
 	s.journal.mu.RLock()
 	defer s.journal.mu.RUnlock()
 	for _, entry := range s.journal.items {
-		if entry.SpawnIntent && !entry.terminal() || len(entry.Reports) > 0 && entry.Reports[len(entry.Reports)-1].Event == "unknown" {
+		if entry.SpawnIntent && !entry.terminal() {
 			return "unknown"
 		}
 	}

@@ -198,7 +198,7 @@ and must set `VITE_API_BASE_URL` to the public Rails API origin. Use the
 authorized Cloudflare Pages project/deployment mechanism; do not add hosting
 credentials to this repository.
 
-## Remote Agent release staging
+## Remote Agent releases
 
 Run the release tasks in the Rails environment as an operator. There is one
 active target for the entire fleet. Use the public, versioned `manifest.json`
@@ -210,27 +210,35 @@ bundle exec rake remote_agents:release:status
 bundle exec rake remote_agents:release:withdraw
 ```
 
-Agents with an updater-capable stable build and embedded release keys receive
-the target on their existing authenticated WSS connection, on either protocol.
-Agents already at or above the target are skipped unless already fenced. Older
-binaries that do not speak update control need a one-time bootstrap onto a
-capable release; they continue normal dispatch until then.
+Upgrade Rails before publishing an activation target. Hosts without an
+activation-capable agent need one manual upgrade to a trusted stable build with
+embedded update keys. Keep the existing enrollment, `-state`, server, and
+protocol arguments. Run one agent against that state under an OS supervisor
+that restarts after a clean exit and starts a fixed executable in a directory
+writable by the service account. This is `Restart=always` for systemd,
+`KeepAlive` for launchd, or the equivalent setting in a Windows service wrapper
+that runs the agent's console command. A manually launched agent exits after
+activation and must be started again manually.
 
-Rails fences an eligible agent before asking it to stage or observe its work.
-The fence survives reconnects, agent restarts, and failed downloads. Agents
-report their local work observation and staging outcome repeatedly; compare the
-observation generation with the current session generation. `idle` means no
-tracked local work was observed. Drain remains `pending`: an already issued v1
-operation can lack a durable result, and a restarted v1 agent cannot rule out
-an orphan from saved start metadata. An operation issued before the fence may
-still be in transit or finish after the fence. Rails accepts late results and
-can poll previously acknowledged v1 starts for output without replaying starts
-or file/placement commands. No binary is installed or restarted by this flow.
+Rails fences an eligible agent before delivering the target over authenticated
+WSS (v1 or v2). The agent stages and verifies it while existing LB work
+settles. After tracked commands and in-flight operations settle, it re-verifies
+the bytes it installs, replaces its executable, and exits. Saved
+legacy `starting` or `running` metadata can leave an update pending; terminal
+executions do not require checking arbitrary descendants. Rails clears the
+agent's fence when the restarted agent advertises the target version or newer
+over its authenticated socket. The `status` task shows fenced and installed
+agents for the current target.
 
-Withdraw explicitly to reopen admission or change the selected release.
-Work that is still dispatchable can resume after withdrawal.
-Withdrawal does not delete already staged bytes or cancel an in-progress
-download; the agent still enforces the installed/staged version floor.
+The prior executable is retained alongside the installation as `.previous`
+(or `.previous.exe` on Windows). Unix switches the executable path atomically.
+Windows renames the running image aside before placing the verified replacement;
+if interrupted between renames, the prior `.previous.exe` is still bootable.
+If manual recovery is needed, withdraw the bad target first, stop the service,
+restore the prior executable to the configured path, then start the service with
+the same arguments and state. Withdrawal reopens remaining fences; only use it
+once you are ready for work to resume. It does not remove staged files or cancel
+a swap already in progress. Publish a higher version for a corrected release.
 
 ## Live MCP acceptance
 

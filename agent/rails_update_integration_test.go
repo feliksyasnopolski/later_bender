@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -29,21 +28,33 @@ import (
 
 func TestRailsFleetUpdate(t *testing.T) {
 	root := railsFixtureDir(t)
-	binary := filepath.Join(root, "agent")
 	key, signer, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	runFixtureCommand(t, exec.Command("go", "build", "-ldflags", "-X main.Version=v1.0.0 -X main.UpdatePublicKeys="+base64.StdEncoding.EncodeToString(key), "-o", binary, "."))
+	build := func(version string) []byte {
+		binary := filepath.Join(root, version)
+		runFixtureCommand(t, exec.Command("go", "build", "-ldflags", "-X main.Version="+version+" -X main.UpdatePublicKeys="+base64.StdEncoding.EncodeToString(key), "-o", binary, "."))
+		data, err := os.ReadFile(binary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	old, asset := build("v1.0.0"), build("v1.1.0")
 	for _, protocol := range []string{"v1", "v2"} {
-		t.Run(protocol, func(t *testing.T) { testRailsFleetUpdate(t, protocol, binary, signer) })
+		t.Run(protocol, func(t *testing.T) { testRailsFleetUpdate(t, protocol, old, asset, signer) })
 	}
 }
 
-func testRailsFleetUpdate(t *testing.T, protocol, binary string, signer ed25519.PrivateKey) {
+func testRailsFleetUpdate(t *testing.T, protocol string, old, asset []byte, signer ed25519.PrivateKey) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
 	defer cancel()
 	root := railsFixtureDir(t)
+	binary := filepath.Join(root, "agent")
+	if err := os.WriteFile(binary, old, 0700); err != nil {
+		t.Fatal(err)
+	}
 	fixture := newRailsWSSFixture(t, ctx, root)
 	transport, _ := fixture.startPuma(t, ctx, "rails")
 	fault := &fleetUpdateFault{}
@@ -52,7 +63,6 @@ func testRailsFleetUpdate(t *testing.T, protocol, binary string, signer ed25519.
 	state := filepath.Join(root, "state")
 	api := railsFixtureAPI{base: proxy.URL, token: fixture.tokens.APIToken, client: proxy.Client()}
 
-	asset := []byte("candidate bytes, never executed")
 	digest := sha256.Sum256(asset)
 	downloadStarted, finishDownload := make(chan struct{}, 1), make(chan struct{})
 	var downloads atomic.Int32
@@ -97,6 +107,10 @@ func testRailsFleetUpdate(t *testing.T, protocol, binary string, signer ed25519.
 		return cmd
 	}
 	runFixtureCommand(t, agentCommand("enroll", "-token", fixture.tokens.EnrollmentToken))
+	identity, err := os.ReadFile(filepath.Join(state, "identity.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if protocol == "v2" {
 		fixtureEval(t, fixture, `RemoteAgentV2.enable!(RemoteAgent.first!); puts "{}"`)
 	}
@@ -135,6 +149,13 @@ puts JSON.generate(ref: execution.ref, placement: placement.reporting_key)
 		workDir, ref = filepath.Join(state, "v2", "workspaces", stringValue(data["placement"])), stringValue(data["ref"])
 	}
 	fixtureWait(t, ctx, "Rails acknowledged the active child", fault.started.Load)
+	var journalID []byte
+	if protocol == "v2" {
+		journalID, err = os.ReadFile(filepath.Join(state, "v2", "journal-id"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	fixtureEval(t, fixture, fmt.Sprintf(`RemoteAgentReleaseTarget.publish!(%q); puts "{}"`, release.URL+"/v1.1.0/manifest.json"))
 	receiveFixtureEvent(t, ctx, downloadStarted)
 	observation := func() map[string]any {
@@ -146,15 +167,36 @@ puts JSON.generate(ref: execution.ref, placement: placement.reporting_key)
 		return value["fence"] != nil && status["stage"] == "staging" && status["work"] == "active"
 	})
 	if protocol == "v1" {
-		api.request(t, "POST", "/api/workspaces/"+workspace+"/executions", `{"command":"touch forbidden","timeout_seconds":5}`)
+		api.request(t, "POST", "/api/workspaces/"+workspace+"/executions", `{"command":"touch resumed","timeout_seconds":5}`)
 	} else {
-		fixtureEval(t, fixture, `RemoteAgentV2.submit!(RemoteWorkspacePlacement.first!, command: "touch forbidden"); puts "{}"`)
+		fixtureEval(t, fixture, `RemoteAgentV2.submit!(RemoteWorkspacePlacement.first!, command: "touch resumed"); puts "{}"`)
+	}
+	close(finishDownload)
+	fixtureWait(t, ctx, "verified release staged while the tracked child is still active", func() bool {
+		status := mapValue(observation()["observation"])
+		return status["stage"] == "staged" && status["work"] == "active"
+	})
+	assertUpdateFile(t, binary, old)
+	if _, err := os.Stat(filepath.Join(workDir, "resumed")); !os.IsNotExist(err) {
+		t.Fatalf("new execution ran before activation: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(workDir, "release"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	close(finishDownload)
-	fixtureWait(t, ctx, "terminal Rails result and output while fenced", func() bool {
+	receiveFixtureEvent(t, ctx, exited)
+	if !first.ProcessState.Success() {
+		t.Fatalf("first agent did not exit cleanly for the supervisor: %v", first.ProcessState)
+	}
+	assertUpdateFile(t, binary, asset)
+	assertUpdateFile(t, previousAgentBinary(binary), old)
+	assertUpdateFile(t, filepath.Join(state, "updates", "v1.1.0", updateAssetName()), asset)
+	startFixtureProcess(t, root, "agent-restarted", agentCommand("run", "-protocol", protocol))
+	fixtureWait(t, ctx, "restarted agent advertised the installed release and cleared the fence", func() bool {
+		value := observation()
+		status := mapValue(value["observation"])
+		return value["fence"] == nil && value["generation"] == status["generation"] && intValue(value["generation"]) > 1 && status["stage"] == "installed"
+	})
+	fixtureWait(t, ctx, "terminal Rails result and output survived activation", func() bool {
 		if protocol == "v1" {
 			value := api.request(t, "GET", "/api/workspace-executions/"+ref, "")
 			return value["state"] == "exited" && mapValue(value["stdout"])["data"] == "workload-ok"
@@ -162,24 +204,19 @@ puts JSON.generate(ref: execution.ref, placement: placement.reporting_key)
 		value := fixtureEval(t, fixture, fmt.Sprintf(`e = WorkspaceExecution.find_by!(ref: %q); puts JSON.generate(state: e.state, stdout: e.stdout_data)`, ref))
 		return value["state"] == "exited" && value["stdout"] == "workload-ok"
 	})
-	fixtureWait(t, ctx, "lost idle report replayed on next generation", func() bool {
-		value := observation()
-		status := mapValue(value["observation"])
-		return fault.dropped.Load() && value["generation"] == status["generation"] && intValue(value["generation"]) > 1 && status["stage"] == "staged" && status["work"] == "idle"
+	fixtureWait(t, ctx, "previously fenced execution started after restart", func() bool {
+		_, err := os.Stat(filepath.Join(workDir, "resumed"))
+		return err == nil
 	})
-	if err := first.Process.Kill(); err != nil {
-		t.Fatal(err)
+	assertUpdateFile(t, filepath.Join(state, "identity.json"), identity)
+	if protocol == "v2" {
+		assertUpdateFile(t, filepath.Join(state, "v2", "journal-id"), journalID)
+		if !readV2FixtureEntry(t, filepath.Join(state, "v2", ref+".json")).terminal() {
+			t.Fatal("terminal execution disappeared from the upgraded journal")
+		}
 	}
-	receiveFixtureEvent(t, ctx, exited)
-	startFixtureProcess(t, root, "agent-restarted", agentCommand("run", "-protocol", protocol))
-	fixtureWait(t, ctx, "restarted agent verified staged bytes and reported on a still-fenced generation", func() bool {
-		value := observation()
-		status := mapValue(value["observation"])
-		return value["fence"] != nil && value["generation"] == status["generation"] && intValue(value["generation"]) > 2 && status["stage"] == "staged"
-	})
-	got, err := os.ReadFile(filepath.Join(state, "updates", "v1.1.0", updateAssetName()))
-	if err != nil || !bytes.Equal(got, asset) || downloads.Load() != 1 || fault.newCommands.Load() != 0 {
-		t.Fatalf("staging/error=%v downloads=%d unexpected commands=%d", err, downloads.Load(), fault.newCommands.Load())
+	if !fault.dropped.Load() || downloads.Load() != 1 || fault.newCommands.Load() != 0 {
+		t.Fatalf("idle report dropped=%v downloads=%d unexpected commands=%d", fault.dropped.Load(), downloads.Load(), fault.newCommands.Load())
 	}
 }
 
@@ -197,6 +234,7 @@ func (f *fleetUpdateFault) proxy(transport *http.Transport) http.Handler {
 			return
 		}
 		protocols := websocket.Subprotocols(r)
+		updated := r.Header.Get("X-Remote-Agent-Update-Version") == "v1.1.0"
 		headers := http.Header{}
 		for _, key := range []string{"Authorization", "X-Remote-Agent-Journal-Id", "X-Remote-Agent-Update-Version"} {
 			if value := r.Header.Get(key); value != "" {
@@ -258,7 +296,7 @@ func (f *fleetUpdateFault) proxy(transport *http.Transport) http.Handler {
 			case "update_target":
 				f.target.Store(true)
 			case "command", "operation":
-				if f.target.Load() && mapValue(msg["operation"])["type"] != "poll_execution" {
+				if f.target.Load() && !updated && mapValue(msg["operation"])["type"] != "poll_execution" {
 					f.newCommands.Add(1)
 				}
 			}

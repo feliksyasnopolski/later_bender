@@ -100,8 +100,8 @@ func runV2(ctx context.Context, client *Client, store Store, identity *Identity)
 		if _, err := authenticate(ctx, client, identity); err == nil {
 			err = connectV2(ctx, client, journal, commands, supervisor, acks)
 			var invalid v2ProtocolError
-			if errors.As(err, &invalid) {
-				return invalid
+			if errors.Is(err, errUpdateActivated) || errors.As(err, &invalid) {
+				return err
 			}
 			if ctx.Err() == nil {
 				log.Printf("remote_agent_v2 event=disconnected error_type=%T", err)
@@ -277,11 +277,11 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 			}
 			switch frame.Type {
 			case "update_target":
-				if status := updates.observe(frame.updateTarget, ready.Generation, supervisor.updateWork); status != nil {
+				if err := updates.handleTarget(frame.updateTarget, ready.Generation, supervisor.updateWork, func(status map[string]any) error {
 					_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-					if err := conn.WriteJSON(status); err != nil {
-						return err
-					}
+					return conn.WriteJSON(status)
+				}); err != nil {
+					return err
 				}
 			case "output_ack":
 				if outputReplies == nil {

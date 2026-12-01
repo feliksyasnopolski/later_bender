@@ -826,6 +826,7 @@ func startNativeWithClient(ctx context.Context, c *Client, s Store, op Operation
 		_ = errout.Close()
 		now := time.Now().UTC()
 		code := cmd.ProcessState.ExitCode()
+		e.mu.Lock()
 		state := "exited"
 		if e.timedOut {
 			state = "timed_out"
@@ -833,10 +834,9 @@ func startNativeWithClient(ctx context.Context, c *Client, s Store, op Operation
 		if e.cancelled && !e.timedOut {
 			state = "cancelled"
 		}
-		e.mu.Lock()
 		e.State, e.FinishedAt, e.ExitCode = state, &now, &code
-		e.mu.Unlock()
 		_ = atomicJSON(metadataPath, e, 0600)
+		e.mu.Unlock()
 	}()
 	return e, nil
 }
@@ -1483,7 +1483,9 @@ func run(ctx context.Context, c *Client, store Store, id *Identity) error {
 			backoff = minDuration(backoff*2, 30*time.Second)
 			continue
 		}
-		_ = runWSS(ctx, c, store, id, dispatcher)
+		if err := runWSS(ctx, c, store, id, dispatcher); errors.Is(err, errUpdateActivated) {
+			return err
+		}
 		if err := waitBackoff(ctx, backoff); err != nil {
 			return err
 		}
@@ -1607,11 +1609,10 @@ func runWSS(ctx context.Context, c *Client, store Store, id *Identity, dispatche
 			case "update_target":
 				target := updateTarget{stringValue(message.Payload["directive_id"]), stringValue(message.Payload["manifest_url"])}
 				generation, _ := message.Payload["generation"].(float64)
-				status := c.updates.observe(target, int64(generation), dispatcher.updateWork)
-				if status != nil {
-					if err := send("update_status", status); err != nil {
-						return err
-					}
+				if err := c.updates.handleTarget(target, int64(generation), dispatcher.updateWork, func(status map[string]any) error {
+					return send("update_status", status)
+				}); err != nil {
+					return err
 				}
 			case "ping":
 				started := time.Now()
@@ -1869,6 +1870,10 @@ func main() {
 		stop()
 	default:
 		log.Fatal("unknown control protocol")
+	}
+	if errors.Is(err, errUpdateActivated) {
+		log.Print(err)
+		return
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)

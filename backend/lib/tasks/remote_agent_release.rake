@@ -12,7 +12,10 @@ namespace :remote_agents do
       agents = RemoteAgent.where.not(update_fence: nil).order(:id).map do |agent|
         { agent_id: agent.id, ref: agent.ref, session_generation: agent.session_generation, drain: "pending", observation: agent.update_observation }
       end
-      puts JSON.pretty_generate(manifest_url: target&.manifest_url, directive_id: target&.directive_id, fenced_agents: agents)
+      installed = target&.directive_id? ? RemoteAgent.where("update_observation->>'directive_id' = ?", target.directive_id).order(:id).map { |agent|
+        { agent_id: agent.id, ref: agent.ref, observation: agent.update_observation }
+      } : []
+      puts JSON.pretty_generate(manifest_url: target&.manifest_url, directive_id: target&.directive_id, fenced_agents: agents, installed_agents: installed)
     end
 
     desc "Withdraw the release target and reopen dispatch on all fenced Remote Agents"

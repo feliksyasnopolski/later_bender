@@ -60,10 +60,14 @@ RSpec.describe RemoteAgentReleaseTarget do
     expect { RemoteAgentTransport.record_update_status!(replacement, status.merge("log" => "secret")) }.to raise_error(ArgumentError)
     RemoteAgentTransport.record_update_status!(replacement, status)
     expect(agent.reload.update_observation).to include(status.slice("generation", "stage", "work"))
-    described_class.withdraw!
-    RemoteAgentTransport.record_update_status!(replacement, status)
-    expect(agent.reload).to have_attributes(update_fence: nil, update_observation: nil)
-    expect(RemoteAgentTransport.operations(replacement).fetch("operations")).to contain_exactly(
+    expect(agent.update_fence).to eq(target.directive_id)
+    installed = new_session
+    expect { RemoteAgentTransport.update_target(replacement, "v1.2.3") }.to raise_error(SecurityError)
+    expect(RemoteAgentTransport.update_target(installed, "v1.2.3")).to be_nil
+    RemoteAgentTransport.record_update_status!(installed, status.merge("generation" => installed.generation))
+    expect(agent.reload).to have_attributes(update_fence: nil, update_observation: include(
+      "stage" => "installed", "version" => "v1.2.3", "directive_id" => target.directive_id, "generation" => installed.generation))
+    expect(RemoteAgentTransport.operations(installed).fetch("operations")).to contain_exactly(
       include("operation_id" => pending.operation_id), include("operation_id" => data.operation_id))
   end
 

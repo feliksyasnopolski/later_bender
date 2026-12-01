@@ -35,9 +35,19 @@ class RemoteAgentReleaseTarget < ApplicationRecord
       next unless target.directive_id?
 
       with_agent.call(session) do |agent|
-        next unless agent.update_fence? || (target.version <=> version).positive?
+        unless (target.version <=> version).positive?
+          if agent.update_fence == target.directive_id
+            # Only the installed version on the current authenticated socket
+            # clears the fence. A staged/idle status from the old agent cannot.
+            agent.update!(update_fence: nil, update_observation: {
+              "directive_id" => target.directive_id, "generation" => session.generation,
+              "stage" => "installed", "version" => installed, "observed_at" => Time.current.iso8601(6)
+            })
+          end
+          next
+        end
 
-        agent.update!(update_fence: target.directive_id) unless agent.update_fence?
+        agent.update!(update_fence: target.directive_id, update_observation: nil) unless agent.update_fence?
         { "type" => "update_target", "generation" => session.generation,
           "directive_id" => target.directive_id, "manifest_url" => target.manifest_url }
       end

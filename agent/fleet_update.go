@@ -4,13 +4,16 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -21,6 +24,7 @@ type updateTarget struct {
 }
 
 var updateDirectiveID = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+var errUpdateActivated = errors.New("update activated; restart under the service supervisor")
 
 // One bounded asynchronous staging attempt per running agent. The socket
 // drives retries and observations; neither owns the download's lifetime.
@@ -53,7 +57,7 @@ func (u *agentUpdater) advertise(headers http.Header) {
 	}
 }
 
-func (u *agentUpdater) observe(target updateTarget, generation int64, work func() string) map[string]any {
+func (u *agentUpdater) handleTarget(target updateTarget, generation int64, work func() string, send func(map[string]any) error) error {
 	if u == nil || generation <= 0 || !updateDirectiveID.MatchString(target.DirectiveID) || len(target.ManifestURL) > 512 {
 		return nil
 	}
@@ -67,7 +71,27 @@ func (u *agentUpdater) observe(target updateTarget, generation int64, work func(
 		return nil
 	}
 	stage := u.stageFor(target, tag, version)
-	return map[string]any{"type": "update_status", "directive_id": target.DirectiveID, "generation": generation, "stage": stage, "work": work()}
+	state := work()
+	if err := send(map[string]any{"type": "update_status", "directive_id": target.DirectiveID, "generation": generation, "stage": stage, "work": state}); err != nil {
+		return err
+	}
+	if stage != "staged" || state != "idle" {
+		return nil
+	}
+	// Consume the target in the same socket loop that admits operations. Rails
+	// committed its fence before this frame; local workers have now drained.
+	executable, err := os.Executable()
+	if err == nil {
+		err = u.activate(tag, executable)
+	}
+	if err != nil {
+		log.Printf("remote_agent_update event=activation_failed version=%s error=%v", tag, err)
+		u.mu.Lock()
+		u.stage, u.retryAt = "failed", time.Now().Add(time.Minute)
+		u.mu.Unlock()
+		return nil
+	}
+	return errUpdateActivated
 }
 
 func (u *agentUpdater) stageFor(target updateTarget, tag string, version updateVersion) string {
@@ -84,7 +108,7 @@ func (u *agentUpdater) stageFor(target updateTarget, tag string, version updateV
 		stage := "staged"
 		ctx, cancel := context.WithTimeout(u.ctx, 5*time.Minute)
 		defer cancel()
-		if !u.alreadyStaged(tag) {
+		if u.copyVerifiedStage(tag, io.Discard) != nil {
 			if _, err := stageUpdate(ctx, u.http, u.store.Dir, u.version, target.ManifestURL, u.keys); err != nil {
 				stage = "failed"
 			}
@@ -97,32 +121,77 @@ func (u *agentUpdater) stageFor(target updateTarget, tag string, version updateV
 	return u.stage
 }
 
-// A restart or overlapping manual staging may leave an already published
-// release. Reverify its bytes before calling it staged; no network is needed.
-func (u *agentUpdater) alreadyStaged(tag string) bool {
+// Reverify on restart and verify the actual bytes copied for activation.
+func (u *agentUpdater) copyVerifiedStage(tag string, dst io.Writer) error {
 	dir := filepath.Join(u.store.Dir, "updates", tag)
 	raw, err := readStagedMetadata(dir, "manifest.json", maxUpdateManifestSize)
-	if err != nil || len(raw) > maxUpdateManifestSize {
-		return false
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxUpdateManifestSize {
+		return errors.New("staged manifest exceeds size limit")
 	}
 	sig, err := readStagedMetadata(dir, "manifest.json.sig", ed25519.SignatureSize)
 	if err != nil {
-		return false
+		return err
 	}
 	manifest, err := verifyUpdateManifest(raw, sig, u.keys)
-	if err != nil || manifest.Version != tag {
-		return false
+	if err != nil {
+		return err
+	}
+	if manifest.Version != tag {
+		return errors.New("staged manifest does not match target version")
 	}
 	asset, digest, err := manifest.platformAsset()
 	if err != nil {
-		return false
+		return err
 	}
 	file, err := os.Open(filepath.Join(dir, asset.Name))
 	if err != nil {
-		return false
+		return err
 	}
 	defer file.Close()
-	return verifyUpdateAsset(io.Discard, file, asset, digest) == nil
+	return verifyUpdateAsset(dst, file, asset, digest)
+}
+
+func (u *agentUpdater) activate(tag, executable string) error {
+	installed, err := filepath.EvalSymlinks(executable)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(installed)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("installed agent is not a regular file")
+	}
+	// Copy to the installation filesystem. The executable path is untouched
+	// until the entire copy is verified, synced and closed.
+	file, err := os.CreateTemp(filepath.Dir(installed), ".later-bender-agent-update-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	err = u.copyVerifiedStage(tag, file)
+	if err == nil {
+		err = file.Chmod(info.Mode().Perm())
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if err := errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	return replaceAgentBinary(file.Name(), installed, previousAgentBinary(installed))
+}
+
+func previousAgentBinary(installed string) string {
+	ext := filepath.Ext(installed)
+	if strings.EqualFold(ext, ".exe") {
+		return installed[:len(installed)-len(ext)] + ".previous" + ext
+	}
+	return installed + ".previous"
 }
 
 func readStagedMetadata(dir, name string, limit int64) ([]byte, error) {
@@ -147,7 +216,12 @@ func uncertainLegacyWork(store Store) bool {
 		}
 		raw, err := os.ReadFile(filepath.Join(store.executionDir(entry.Name()), "metadata.json"))
 		var saved LocalExecution
-		if err != nil || json.Unmarshal(raw, &saved) != nil || saved.State == "starting" || saved.State == "running" || saved.State == "lost" || saved.State == "" {
+		if err != nil || json.Unmarshal(raw, &saved) != nil {
+			return true
+		}
+		switch saved.State {
+		case "exited", "timed_out", "cancelled", "lost":
+		default:
 			return true
 		}
 	}

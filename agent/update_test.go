@@ -146,7 +146,13 @@ func TestFleetUpdateReportsFailureForTamperedManifest(t *testing.T) {
 	updater := agentUpdater{ctx: ctx, store: Store{Dir: state}, keys: keys, http: client, version: "v1.0.0", installed: installed}
 	target := updateTarget{"6f189ddd-03db-45f1-b13d-2b46d6529a61", source}
 	for {
-		status := updater.observe(target, int64(1), func() string { return "active" })
+		var status map[string]any
+		if err := updater.handleTarget(target, 1, func() string { return "active" }, func(message map[string]any) error {
+			status = message
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		if status["stage"] == "failed" {
 			if status["work"] != "active" || len(status) != 5 || requests.Load() != 0 {
 				t.Fatalf("unexpected failure status or request count: %v, %d", status, requests.Load())
@@ -170,6 +176,72 @@ func TestLegacyUpdateDoesNotAssumeSavedStartIsIdle(t *testing.T) {
 	}
 	if !uncertainLegacyWork(store) {
 		t.Fatal("an unresolved spawn intent was treated as settled after restart")
+	}
+	if err := atomicJSON(filepath.Join(dir, "metadata.json"), LocalExecution{State: "lost"}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if uncertainLegacyWork(store) {
+		t.Fatal("a terminal tracked execution blocked activation")
+	}
+}
+
+func TestActivationReverifiesStagedBytesBeforeReplacing(t *testing.T) {
+	state := t.TempDir()
+	asset := []byte("candidate executable")
+	source, client, keys, _ := updateFixture(t, "v1.1.0", asset, nil, false, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(asset)
+	})
+	stage, err := stageUpdate(context.Background(), client, state, "v1.0.0", source, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updater := agentUpdater{store: Store{Dir: state}, keys: keys}
+	installed := filepath.Join(t.TempDir(), updateAssetName())
+	old := []byte("installed executable")
+	if err := os.WriteFile(installed, old, 0700); err != nil {
+		t.Fatal(err)
+	}
+	candidate := filepath.Join(stage, updateAssetName())
+	tampered := bytes.Repeat([]byte("x"), len(asset))
+	if err := os.WriteFile(candidate, tampered, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := updater.activate("v1.1.0", installed); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("activation did not reject changed staged bytes: %v", err)
+	}
+	assertUpdateFile(t, installed, old)
+	if _, err := os.Stat(previousAgentBinary(installed)); !os.IsNotExist(err) {
+		t.Fatalf("activation touched the backup before verification: %v", err)
+	}
+	if err := os.WriteFile(candidate, asset, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := updater.activate("v1.1.0", installed); err != nil {
+		t.Fatal(err)
+	}
+	assertUpdateFile(t, installed, asset)
+	assertUpdateFile(t, previousAgentBinary(installed), old)
+	assertUpdateFile(t, candidate, asset)
+}
+
+func TestFailedReplacementLeavesPriorBinaryAtInstallPath(t *testing.T) {
+	dir := t.TempDir()
+	installed := filepath.Join(dir, updateAssetName())
+	old := []byte("installed executable")
+	if err := os.WriteFile(installed, old, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceAgentBinary(filepath.Join(dir, "missing-candidate"), installed, previousAgentBinary(installed)); err == nil {
+		t.Fatal("replacement succeeded with no candidate")
+	}
+	assertUpdateFile(t, installed, old)
+}
+
+func assertUpdateFile(t *testing.T, path string, want []byte) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("%s: bytes differ or could not read file: %v", path, err)
 	}
 }
 

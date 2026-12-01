@@ -105,33 +105,7 @@ and downloads from the beginning. Concurrent stages for the same state are
 serialized by a local OS file lock; contenders fail and can be retried.
 
 Only stable versions strictly newer than both the installed build used to stage
-and the highest staged tag are eligible. The version directories record the
-staged high-water mark, so keep the highest directory even if the candidate is
-rejected for installation. A repeated request for an already staged release is
-rejected. Staging has no release discovery or freshness signal: the caller
-selects a versioned URL. A future authenticated fleet target must provide that
-signal. Staging state is local; restoring an earlier state backup also restores
-its staging floor.
-
-### Remaining: unattended activation and rollback
-
-Before either protocol can activate an update, Rails must set a durable,
-session-bound drain fence shared by admission and dispatch. For v1 it must
-account for starts already handed to the socket, including unacknowledged starts;
-for v2 it must cover both offers and spawn grants. Both must keep active work and
-its reporting paths alive, exchange active-work status, and confirm quiescence
-against the same fenced update attempt. Ambiguous starts and missing reports
-must keep activation blocked. A local idle check alone cannot authorize a swap.
-
-After quiescence, a short-lived helper still needs to reverify the selected
-candidate, record activation intent, preserve the prior binary and perform a
-same-filesystem replacement. It must support the actual launch method (manual
-or supervisor-managed on Linux/macOS, and replacement after the old executable
-has exited on Windows). Restart with the same arguments and state directory.
-Recovery must distinguish a locally broken binary from temporary loss of Rails
-or WSS; lack of reconnection alone is not proof of failure. Keep the fence
-until a healthy agent reconciles. Partial activation must be resumable or restore
-the retained binary. A deliberate manual rollback should use that retained
-binary and keep the high-water mark; automatic selection must not loop on a
-failed release. These behaviors need runtime acceptance on each supported OS.
-Staged files are not an activation procedure.
+and the highest staged tag can be freshly staged. Keep the highest directory
+even if the release is withdrawn. The manual staging command does not select or
+activate a release. See [Remote Agent releases](../OPERATIONS.md#remote-agent-releases)
+for the fleet target, service supervision, and manual recovery procedure.
