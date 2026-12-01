@@ -4,15 +4,102 @@ package main
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+type reconnectFixtureTransport func(*http.Request) (*http.Response, error)
+
+func (transport reconnectFixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return transport(req)
+}
+
+func TestRailsV2NetworkRestartWaitsForRunningExecution(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 55*time.Second)
+	defer cancel()
+	ready := make(chan v2Frame, 2)
+	var offline atomic.Bool
+	pilot := newV2AdmissionFixture(t, ctx, func(frame v2Frame, number int32, upstream *websocket.Conn, kind int, raw []byte) bool {
+		if number == 1 && frame.Type == "report" && frame.Revision == 1 {
+			offline.Store(true)
+			return false
+		}
+		return upstream.WriteMessage(kind, raw) == nil
+	}, func(frame v2Frame, _ int32, client *websocket.Conn, kind int, raw []byte) bool {
+		if err := client.WriteMessage(kind, raw); err != nil {
+			return false
+		}
+		if frame.Type == "ready" {
+			ready <- frame
+		}
+		return true
+	})
+	store := Store{Dir: pilot.state}
+	identity, err := store.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var offlineAttempts atomic.Int32
+	retriedAfterDeadline := make(chan struct{})
+	transport := reconnectFixtureTransport(func(req *http.Request) (*http.Response, error) {
+		if offline.Load() {
+			switch offlineAttempts.Add(1) {
+			case 1:
+				// Simulate a wedged auth POST through the recovery deadline.
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			case 2:
+				close(retriedAfterDeadline)
+			}
+			return nil, errors.New("fixture control plane offline")
+		}
+		return http.DefaultTransport.RoundTrip(req)
+	})
+	client := &Client{Base: pilot.url, HTTP: &http.Client{Transport: transport, Timeout: 20 * time.Second}}
+	done := make(chan error, 1)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		done <- runAgent(ctx, client, store, identity, 3*time.Second)
+	}()
+	t.Cleanup(func() { cancel(); <-stopped })
+	first := receiveFixtureEvent(t, ctx, ready)
+	submission := pilot.submit(t, "while [ ! -f release ]; do sleep 0.05; done; exit 7")
+	select {
+	case <-retriedAfterDeadline:
+	case err := <-done:
+		t.Fatalf("agent exited while an execution was running: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	workspace := filepath.Join(pilot.state, "v2", "workspaces", stringValue(submission["placement"]))
+	if err := os.WriteFile(filepath.Join(workspace, "release"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	requireControlPlaneRestart(t, done)
+	entryPath := filepath.Join(pilot.state, "v2", stringValue(submission["ref"])+".json")
+	entry := readV2FixtureEntry(t, entryPath)
+	if len(entry.Reports) != 2 || entry.Reports[1].Event != "finished" || entry.Reports[1].StopCause != "" ||
+		entry.Reports[1].ExitCode == nil || *entry.Reports[1].ExitCode != 7 {
+		t.Fatalf("execution did not finish naturally before network recovery exit: %+v", entry.Reports)
+	}
+	pilot.startAgent(t, "network-recovery-restarted")
+	if next := receiveFixtureEvent(t, ctx, ready); next.Generation <= first.Generation {
+		t.Fatalf("replacement did not establish a new session: %+v", next)
+	}
+	fixtureWait(t, ctx, "terminal report replayed after recovery restart", func() bool {
+		return readV2FixtureEntry(t, entryPath).Acked == 2
+	})
+}
 
 func TestRailsV2SupervisesParallelExecutionsAcrossReconnect(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)

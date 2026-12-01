@@ -49,7 +49,7 @@ type v2ProtocolError struct{ reason string }
 
 func (e v2ProtocolError) Error() string { return e.reason }
 
-func runAgent(ctx context.Context, client *Client, store Store, identity *Identity) (result error) {
+func runAgent(ctx context.Context, client *Client, store Store, identity *Identity, failureWindow time.Duration) (result error) {
 	if err := v2PlatformReady(); err != nil {
 		return err
 	}
@@ -96,23 +96,44 @@ func runAgent(ctx context.Context, client *Client, store Store, identity *Identi
 		operations.workers.Wait()
 		select {
 		case err := <-failure:
-			if result == nil || errors.Is(result, context.Canceled) {
+			if result == nil || errors.Is(result, context.Canceled) || errors.Is(result, errControlPlaneRestart) {
 				result = err
 			}
 		default:
 		}
 	}()
 
+	restartAt := time.Now().Add(failureWindow)
 	for ctx.Err() == nil {
-		if err := authenticate(ctx, client, identity); err == nil {
-			err = connectV2(ctx, client, journal, commands, supervisor, acks, operations)
+		now := time.Now()
+		// Bound establishment even if a socket sends pings without becoming ready.
+		// A minute allows both 20s auth requests, the 5s upgrade, and time for ready.
+		attemptDeadline := now.Add(time.Minute)
+		if remaining := restartAt.Sub(now); remaining > 0 {
+			attemptDeadline = now.Add(min(remaining, time.Minute))
+		} else if supervisor.updateWork() == "idle" && !operations.running() {
+			// With the socket closed, no new work can enter either supervisor.
+			return errControlPlaneRestart
+		}
+		attempt, endAttempt := context.WithDeadline(ctx, attemptDeadline)
+		err := authenticate(attempt, client, identity)
+		if err == nil {
+			var ready bool
+			ready, err = connectV2(ctx, attempt, client, journal, commands, supervisor, acks, operations)
+			endAttempt()
 			var invalid v2ProtocolError
 			if errors.Is(err, errUpdateActivated) || errors.As(err, &invalid) {
 				return err
 			}
+			if ready {
+				// Start a fresh window at the loss of this usable connection.
+				restartAt = time.Now().Add(failureWindow)
+			}
 			if ctx.Err() == nil {
 				log.Printf("remote_agent event=disconnected error_type=%T", err)
 			}
+		} else {
+			endAttempt()
 		}
 		_ = waitBackoff(ctx, 2*time.Second)
 	}
@@ -134,22 +155,22 @@ func v2Worker[T any](ctx context.Context, workers *sync.WaitGroup, input <-chan 
 	}
 }
 
-func connectV2(ctx context.Context, client *Client, journal *v2Journal, commands chan<- v2Command, supervisor *v2Supervisor, acks chan<- v2Report, operations *workspaceOperations) error {
+func connectV2(ctx, attempt context.Context, client *Client, journal *v2Journal, commands chan<- v2Command, supervisor *v2Supervisor, acks chan<- v2Report, operations *workspaceOperations) (bool, error) {
 	dialAt := time.Now()
 	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second, Subprotocols: []string{v2Protocol}}
 	url := websocketURL(client.Base)
 	headers := http.Header{"Authorization": {"Bearer " + client.session()}, "X-Remote-Agent-Journal-Id": {journal.id}}
 	client.updates.advertise(headers)
-	conn, response, err := dialer.DialContext(ctx, url, headers)
+	conn, response, err := dialer.DialContext(attempt, url, headers)
 	if err != nil {
 		if response != nil && (response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusBadRequest) {
-			return v2ProtocolError{"Remote Agent session or subprotocol rejected"}
+			return false, v2ProtocolError{"Remote Agent session or subprotocol rejected"}
 		}
-		return err
+		return false, err
 	}
 	defer conn.Close()
 	if conn.Subprotocol() != v2Protocol {
-		return v2ProtocolError{"v2 subprotocol was not negotiated"}
+		return false, v2ProtocolError{"v2 subprotocol was not negotiated"}
 	}
 	socket, endSocket := context.WithCancel(ctx)
 	defer endSocket()
@@ -179,17 +200,19 @@ func connectV2(ctx context.Context, client *Client, journal *v2Journal, commands
 	}()
 	var ready v2Frame
 	select {
+	case <-attempt.Done():
+		return false, attempt.Err()
 	case <-socket.Done():
-		return socket.Err()
+		return false, socket.Err()
 	case ready = <-frames:
 		if ready.Type != "ready" || ready.Generation <= 0 || ready.ServerTime.IsZero() {
-			return v2ProtocolError{"invalid v2 ready frame"}
+			return false, v2ProtocolError{"invalid v2 ready frame"}
 		}
 		if ready.JournalID != journal.id {
-			return v2ProtocolError{"v2 journal admission was not negotiated"}
+			return false, v2ProtocolError{"v2 journal admission was not negotiated"}
 		}
 	}
-	return exchangeV2(socket, conn, journal, commands, supervisor, acks, ready, dialAt, frames, client.updates, operations)
+	return true, exchangeV2(socket, conn, journal, commands, supervisor, acks, ready, dialAt, frames, client.updates, operations)
 }
 
 func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal, commands chan<- v2Command, supervisor *v2Supervisor, acks chan<- v2Report, ready v2Frame, dialAt time.Time, frames <-chan v2Frame, updates *agentUpdater, operations *workspaceOperations) error {

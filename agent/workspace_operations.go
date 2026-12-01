@@ -147,6 +147,19 @@ func (d *workspaceOperations) busy() bool {
 	return len(d.jobs) > 0
 }
 
+func (d *workspaceOperations) running() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, job := range d.jobs {
+		if job.result == nil {
+			return true
+		}
+	}
+	// An unacknowledged result alone cannot drain offline. Rails can replay
+	// the operation after restart if it hasn't committed a result yet.
+	return false
+}
+
 type preparedWorkspace struct {
 	OperationID  string `json:"operation_id"`
 	SpecHash     string `json:"spec_hash"`
