@@ -12,7 +12,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -41,6 +40,7 @@ type v2Capture struct {
 	digest               hash.Hash
 	done                 chan error
 	state                v2Stream
+	terminal             bool
 }
 
 func openV2Capture(path string) (*v2Capture, error) {
@@ -72,6 +72,10 @@ func (c *v2Capture) drain() {
 	_ = c.writer.Close()
 	go func() {
 		_, err := io.Copy(c, c.reader)
+		// Linux returns EIO when the last PTY slave closes.
+		if c.terminal && errors.Is(err, syscall.EIO) {
+			err = nil
+		}
 		c.done <- err
 	}()
 }
@@ -114,8 +118,14 @@ func (c *v2Capture) finish() v2Stream {
 }
 
 type v2ExecutionSpec struct {
-	Argv           []string `json:"argv"`
-	TimeoutSeconds *float64 `json:"timeout_seconds"`
+	Argv           []string          `json:"argv"`
+	Invocation     *v2Invocation     `json:"invocation"`
+	Cwd            string            `json:"cwd"`
+	Env            map[string]string `json:"env"`
+	Stdin          string            `json:"stdin"`
+	Interactive    bool              `json:"interactive"`
+	PTY            bool              `json:"pty"`
+	TimeoutSeconds *float64          `json:"timeout_seconds"`
 }
 
 func (spec v2ExecutionSpec) timeout() time.Duration {
@@ -128,17 +138,21 @@ func (spec v2ExecutionSpec) timeout() time.Duration {
 func (command v2Command) spec() (v2ExecutionSpec, error) {
 	var spec v2ExecutionSpec
 	if !wssExecutionID.MatchString(command.ExecutionID) || !wssOperationID.MatchString(command.CommandID) ||
-		!v2UUID.MatchString(command.PlacementID) || command.AdmitBefore.IsZero() || len(command.SpecJSON) > 4096 {
+		!v2UUID.MatchString(command.PlacementID) || command.AdmitBefore.IsZero() || len(command.SpecJSON) > v2MaxSpec {
 		return spec, errors.New("invalid v2 command identity")
 	}
 	sum := sha256.Sum256([]byte(command.SpecJSON))
-	if hex.EncodeToString(sum[:]) != command.SpecHash || json.Unmarshal([]byte(command.SpecJSON), &spec) != nil ||
-		len(spec.Argv) == 0 || len(spec.Argv) > 64 || !filepath.IsAbs(spec.Argv[0]) {
+	decoder := json.NewDecoder(strings.NewReader(command.SpecJSON))
+	decoder.DisallowUnknownFields() // In particular, never accept secret_env in a journaled spec.
+	if hex.EncodeToString(sum[:]) != command.SpecHash || decoder.Decode(&spec) != nil || decoder.Decode(new(any)) != io.EOF || !spec.validInvocation() {
 		return spec, errors.New("invalid v2 command spec")
 	}
-	for _, arg := range spec.Argv {
-		if strings.ContainsRune(arg, 0) {
-			return spec, errors.New("invalid v2 command argument")
+	if _, err := v2RelativeCwd(spec.Cwd); err != nil {
+		return spec, err
+	}
+	for key, value := range spec.Env {
+		if key == "" || strings.ContainsAny(key, "=\x00") || strings.ContainsRune(value, 0) {
+			return spec, errors.New("invalid v2 execution environment")
 		}
 	}
 	if seconds := spec.TimeoutSeconds; seconds != nil && (*seconds < 0.001 || *seconds > 3600) {
@@ -147,7 +161,7 @@ func (command v2Command) spec() (v2ExecutionSpec, error) {
 	return spec, nil
 }
 
-func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan struct{}) error {
+func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan struct{}, input *v2InputMailbox) error {
 	if !j.claimUnattempted(offer.claim) || ctx.Err() != nil {
 		return nil
 	}
@@ -166,10 +180,17 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan s
 	if err != nil {
 		return err
 	}
-	workspace := filepath.Join(j.root, "workspaces", command.PlacementID)
-	if err := os.MkdirAll(workspace, 0700); err != nil {
-		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "capture_open_failed"})
+	relative, _ := v2RelativeCwd(spec.Cwd) // Validated with the immutable spec.
+	cwd, err := openV2Cwd(j.root, command.PlacementID, relative)
+	if err != nil {
+		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "invalid_cwd"})
 	}
+	defer cwd.Close()
+	workspace, err := filepath.Abs(filepath.Join(j.root, "workspaces", command.PlacementID))
+	if err != nil {
+		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "invalid_cwd"})
+	}
+	cmd := spec.command(workspace, cwd)
 	stdout, err := openV2Capture(filepath.Join(j.root, ref+".stdout"))
 	if err != nil {
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "capture_open_failed"})
@@ -180,6 +201,12 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan s
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "capture_open_failed"})
 	}
 	defer stderr.close()
+	cmd.Stdout, cmd.Stderr = stdout.writer, stderr.writer
+	terminal, err := prepareV2ProcessIO(cmd, spec, stdout)
+	if err != nil {
+		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "capture_open_failed"})
+	}
+	defer terminal.close()
 
 	if v2Stopped(stopped) {
 		return j.append(ref, v2Report{Event: "not_started", Reason: "cancelled"})
@@ -190,10 +217,6 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan s
 	if !time.Now().Before(offer.deadline) {
 		return j.append(ref, v2Report{Event: "not_started", Reason: "lease_expired"})
 	}
-	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...)
-	cmd.Dir = workspace
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C"}
-	cmd.Stdout, cmd.Stderr = stdout.writer, stderr.writer
 	attempt, err := j.beginSpawn(offer.claim)
 	if err != nil || !attempt {
 		return err
@@ -211,16 +234,19 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan s
 	if v2Stopped(stopped) {
 		return j.append(ref, v2Report{Event: "not_started", Reason: "cancelled"})
 	}
-	if _, err := startNativeCommand(cmd, false); err != nil {
+	if err := terminal.start(cmd); err != nil {
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "spawn_failed"})
 	}
 	started := time.Now()
+	_ = cwd.Close()
 	stdout.drain()
 	stderr.drain()
 	processCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	result := make(chan v2Report, 1)
-	go func() { result <- superviseV2Process(processCtx, stopped, cmd, started.Add(spec.timeout())) }()
+	go func() {
+		result <- superviseV2Process(processCtx, stopped, cmd, started.Add(spec.timeout()), terminal, input)
+	}()
 	startedUTC := started.UTC()
 	startedErr := j.append(ref, v2Report{Event: "started", StartedAt: &startedUTC})
 	if startedErr != nil {

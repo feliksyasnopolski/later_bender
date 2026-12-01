@@ -269,7 +269,7 @@ func (j *v2Journal) claimUnattempted(claim v2Entry) bool {
 	return entry.waitingForGrant() && entry.ReceiptID == claim.ReceiptID
 }
 
-func (j *v2Journal) claimForCancel(frame v2Frame) (v2Entry, bool) {
+func (j *v2Journal) boundClaim(frame v2Frame) (v2Entry, bool) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	entry := j.items[frame.ExecutionID]
@@ -351,7 +351,11 @@ func (j *v2Journal) save(entry v2Entry) error {
 	if !entry.valid(ref) {
 		return errors.New("invalid v2 journal transition")
 	}
-	if err := j.write(ref+".json", func(file *os.File) error { return json.NewEncoder(file).Encode(entry) }); err != nil {
+	if err := j.write(ref+".json", func(file *os.File) error {
+		encoder := json.NewEncoder(file)
+		encoder.SetEscapeHTML(false)
+		return encoder.Encode(entry)
+	}); err != nil {
 		return err
 	}
 	j.mu.Lock()

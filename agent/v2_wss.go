@@ -26,18 +26,23 @@ const (
 type v2Frame struct {
 	v2Command
 	v2OutputACK
-	Type         string    `json:"type"`
-	Kind         string    `json:"kind"`
-	Generation   int64     `json:"generation"`
-	ServerTime   time.Time `json:"server_time"`
-	JournalID    string    `json:"journal_id"`
-	ReceiptID    string    `json:"receipt_id"`
-	CancelID     string    `json:"cancel_command_id"`
-	AuthorizedAt time.Time `json:"authorized_at"`
-	ReportID     string    `json:"report_id"`
-	Revision     int       `json:"revision"`
-	Disposition  string    `json:"disposition"`
-	OutputChunks bool      `json:"output_chunks"`
+	Type          string    `json:"type"`
+	Kind          string    `json:"kind"`
+	Generation    int64     `json:"generation"`
+	ServerTime    time.Time `json:"server_time"`
+	JournalID     string    `json:"journal_id"`
+	ReceiptID     string    `json:"receipt_id"`
+	CancelID      string    `json:"cancel_command_id"`
+	AuthorizedAt  time.Time `json:"authorized_at"`
+	ReportID      string    `json:"report_id"`
+	Revision      int       `json:"revision"`
+	Disposition   string    `json:"disposition"`
+	OutputChunks  bool      `json:"output_chunks"`
+	InputID       string    `json:"input_id"`
+	InputSequence int64     `json:"input_sequence"`
+	InputOffset   int       `json:"input_offset"`
+	InputBytes    string    `json:"input_bytes"`
+	InputFinal    bool      `json:"input_final"`
 }
 
 type v2ProtocolError struct{ reason string }
@@ -191,6 +196,8 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 	sentClaims := make(map[string]bool)
 	var claim v2Entry
 	var claimSentAt time.Time
+	var input v2InputAssembly
+	inputReplies := make(chan v2InputACK, v2ProcessSlots*2)
 	for socket.Err() == nil {
 		if ackQueued && journal.acked(pending) {
 			pending, ackQueued = v2Report{}, false
@@ -234,6 +241,11 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 		case <-tick.C:
 		case err := <-outputErrors:
 			return err
+		case reply := <-inputReplies:
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+			if err := conn.WriteJSON(reply); err != nil {
+				return err
+			}
 		case piece := <-outputSends:
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			if err := conn.WriteJSON(piece.frame(ready.Generation)); err != nil {
@@ -283,8 +295,29 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 				claim = v2Entry{}
 			case "cancel_execution":
 				if frame.JournalID == journal.id && wssOperationID.MatchString(frame.CancelID) {
-					if target, ok := journal.claimForCancel(frame); ok {
+					if target, ok := journal.boundClaim(frame); ok {
 						supervisor.queue(v2Offer{claim: target}, true)
+					}
+				}
+			case "input_execution":
+				if frame.JournalID != journal.id {
+					return errors.New("v2 input journal mismatch")
+				}
+				key, data, final, err := input.receive(frame)
+				if err != nil {
+					return err
+				}
+				if final {
+					reply := func(n int, complete bool) {
+						select {
+						case inputReplies <- v2InputACK{key, "input_ack", ready.Generation, n, complete}:
+						default: // Rails will retire the unacknowledged operation as unknown.
+						}
+					}
+					if target, ok := journal.boundClaim(frame); ok && len(target.Reports) == 1 {
+						supervisor.queueInput(key.Ref, v2InputRequest{sequence: key.Sequence, data: data, reply: reply, socket: socket.Done()})
+					} else {
+						reply(0, false)
 					}
 				}
 			case "report_ack":

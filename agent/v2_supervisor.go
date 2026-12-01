@@ -13,6 +13,7 @@ const v2ProcessSlots = 8
 type v2ExecutionJob struct {
 	pending *v2Offer
 	stopped chan struct{}
+	input   *v2InputMailbox
 }
 
 // The socket queues work without touching disk or waiting for the OS. There is
@@ -49,7 +50,7 @@ func (s *v2Supervisor) queue(offer v2Offer, cancel bool) {
 	if job == nil {
 		// Only durable claims reach this point, so the journal also bounds
 		// the number of owners waiting for a slot.
-		job = &v2ExecutionJob{stopped: make(chan struct{})}
+		job = &v2ExecutionJob{stopped: make(chan struct{}), input: newV2InputMailbox()}
 		s.jobs[ref] = job
 		s.workers.Add(1)
 		go s.run(ref, job)
@@ -60,6 +61,17 @@ func (s *v2Supervisor) queue(offer v2Offer, cancel bool) {
 	job.pending = &offer
 }
 
+func (s *v2Supervisor) queueInput(ref string, request v2InputRequest) {
+	s.mu.Lock()
+	job := s.jobs[ref]
+	s.mu.Unlock()
+	if job == nil {
+		request.reply(0, false)
+		return
+	}
+	job.input.submit(request)
+}
+
 func (s *v2Supervisor) run(ref string, job *v2ExecutionJob) {
 	defer s.workers.Done()
 	s.mu.Lock()
@@ -67,18 +79,20 @@ func (s *v2Supervisor) run(ref string, job *v2ExecutionJob) {
 		offer := *job.pending
 		job.pending = nil
 		s.mu.Unlock()
-		if err := s.execute(offer, job.stopped); err != nil {
+		if err := s.execute(offer, job); err != nil {
 			s.fail(err)
 		}
 		s.mu.Lock()
 	}
 	delete(s.jobs, ref)
 	s.mu.Unlock()
+	job.input.stop()
 }
 
-func (s *v2Supervisor) execute(offer v2Offer, stopped <-chan struct{}) error {
+func (s *v2Supervisor) execute(offer v2Offer, job *v2ExecutionJob) error {
+	stopped := job.stopped
 	if offer.expired || v2Stopped(stopped) {
-		return s.journal.execute(s.ctx, offer, stopped)
+		return s.journal.execute(s.ctx, offer, stopped, job.input)
 	}
 	// Waiting for capacity cannot prolong a lease or pin a grant from a
 	// retired socket; stops and expiry can settle without a process slot.
@@ -94,5 +108,5 @@ func (s *v2Supervisor) execute(offer v2Offer, stopped <-chan struct{}) error {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
 	}
-	return s.journal.execute(s.ctx, offer, stopped)
+	return s.journal.execute(s.ctx, offer, stopped, job.input)
 }

@@ -29,7 +29,7 @@ func TestV2EscalationCoversDescendantAfterLeaderExitsOnTERM(t *testing.T) {
 	stopped := make(chan struct{})
 	result := make(chan v2Report, 1)
 	go func() {
-		result <- superviseV2Process(context.Background(), stopped, cmd, time.Now().Add(5*time.Second))
+		result <- superviseV2Process(context.Background(), stopped, cmd, time.Now().Add(5*time.Second), &v2ProcessIO{}, newV2InputMailbox())
 	}()
 	if err := stdout.SetReadDeadline(time.Now().Add(4 * time.Second)); err != nil {
 		t.Fatal(err)
@@ -62,7 +62,7 @@ func TestV2LateStopPreservesNaturalExit(t *testing.T) {
 	}
 	stopped := make(chan struct{})
 	close(stopped)
-	report := superviseV2Process(context.Background(), stopped, cmd, time.Now())
+	report := superviseV2Process(context.Background(), stopped, cmd, time.Now(), &v2ProcessIO{}, newV2InputMailbox())
 	if report.Event != "finished" || report.ExitCode == nil || *report.ExitCode != 17 || report.StopCause != "" || report.TerminatingSignal != "" {
 		t.Fatalf("a pending cancel or timeout relabeled an already exited process: %+v", report)
 	}

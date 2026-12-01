@@ -31,7 +31,7 @@ func observeV2Exit(pid, options int) (bool, error) {
 	}
 }
 
-func superviseV2Process(ctx context.Context, stopped <-chan struct{}, cmd *exec.Cmd, deadline time.Time) v2Report {
+func superviseV2Process(ctx context.Context, stopped <-chan struct{}, cmd *exec.Cmd, deadline time.Time, terminal *v2ProcessIO, input *v2InputMailbox) v2Report {
 	pid := cmd.Process.Pid
 	exit := make(chan v2ExitObservation, 1)
 	go func() {
@@ -42,15 +42,46 @@ func superviseV2Process(ctx context.Context, stopped <-chan struct{}, cmd *exec.
 	var cause string
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	select {
-	case observation = <-exit:
-	case <-stopped:
-		cause = "cancelled"
-	case <-timer.C:
-		cause = "timeout"
-	case <-ctx.Done():
-		cause = "agent_shutdown"
+	defer terminal.closePipe()
+	stopping := func() bool {
+		return v2Stopped(stopped) || ctx.Err() != nil || !time.Now().Before(deadline)
 	}
+	mayWrite := func() bool {
+		if stopping() {
+			return false
+		}
+		exited, err := observeV2Exit(pid, unix.WNOHANG)
+		return !exited && err == nil
+	}
+	if terminal.initial != "" && mayWrite() {
+		terminal.write([]byte(terminal.initial), deadline)
+	}
+	if !terminal.interactive && !stopping() {
+		terminal.closePipe() // One-shot piped stdin ends with EOF, even on a short write.
+	}
+observe:
+	for {
+		select {
+		case observation = <-exit:
+			break observe
+		case <-stopped:
+			cause = "cancelled"
+			break observe
+		case <-timer.C:
+			cause = "timeout"
+			break observe
+		case <-ctx.Done():
+			cause = "agent_shutdown"
+			break observe
+		case request := <-input.queue:
+			if !terminal.interactive || v2Stopped(request.socket) || !mayWrite() {
+				request.reply(0, false)
+				continue
+			}
+			request.reply(terminal.write(request.data, deadline))
+		}
+	}
+	input.stop()
 	if cause != "" {
 		cause = stopV2Process(pid, cause)
 		observation = <-exit

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -18,6 +19,32 @@ func fixtureV2Command() v2Command {
 		ExecutionID: "WSE-0123456789abcdef01234567", CommandID: "WSOP-0123456789abcdef0123456789abcdef",
 		PlacementID: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa", SpecJSON: spec, SpecHash: fmt.Sprintf("%x", sha256.Sum256([]byte(spec))),
 		AdmitBefore: time.Now().UTC().Round(0),
+	}
+}
+
+func TestV2JournalKeepsCappedInvocationReadable(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	journal, err := openV2Journal(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := fixtureV2Command()
+	const prefix = `{"invocation":{"kind":"shell","command":"cat"},"stdin":"`
+	const suffix = `"}`
+	command.SpecJSON = prefix + strings.Repeat("<", v2MaxSpec-len(prefix)-len(suffix)) + suffix
+	command.SpecHash = fmt.Sprintf("%x", sha256.Sum256([]byte(command.SpecJSON)))
+	claimErr := journal.claim(command)
+	_ = journal.lock.Close()
+	if claimErr != nil {
+		t.Fatal(claimErr)
+	}
+	journal, err = openV2Journal(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.lock.Close()
+	if claim, found := journal.nextClaim(nil); !found || claim.Command != command {
+		t.Fatal("an accepted start spec did not survive journal reopen")
 	}
 }
 
@@ -141,10 +168,10 @@ func TestV2DisconnectedPreflightCanRetryButExpiryIsDefinitive(t *testing.T) {
 	claim, _ := journal.nextClaim(nil)
 	socket, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := journal.execute(context.Background(), v2Offer{claim: claim, socket: socket}, nil); err != nil || !journal.claimUnattempted(claim) {
+	if err := journal.execute(context.Background(), v2Offer{claim: claim, socket: socket}, nil, newV2InputMailbox()); err != nil || !journal.claimUnattempted(claim) {
 		t.Fatalf("pre-spawn disconnect discarded retryable claim: %v", err)
 	}
-	if err := journal.execute(context.Background(), v2Offer{claim: claim, socket: context.Background(), expired: true}, nil); err != nil {
+	if err := journal.execute(context.Background(), v2Offer{claim: claim, socket: context.Background(), expired: true}, nil, newV2InputMailbox()); err != nil {
 		t.Fatal(err)
 	}
 	report, ok := journal.nextReport()

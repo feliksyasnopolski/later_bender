@@ -104,6 +104,7 @@ class RemoteAgentV2Websocket
       last_pong = monotonic
       next_ping = last_pong + PING_INTERVAL
       next_scan = last_pong
+      input_frames = []
       until @stopped
         now = monotonic
         break if now - last_pong >= PONG_DEADLINE || @responses.closed?
@@ -115,11 +116,15 @@ class RemoteAgentV2Websocket
           end
           next_ping = now + PING_INTERVAL
         end
-        if now >= next_scan && @work.empty? && @responses.empty?
+        if now >= next_scan && @work.empty? && @responses.empty? && input_frames.empty?
           enqueue(:commands)
           next_scan = now + 0.5
         end
-        response = pop_response
+        response = input_frames.shift || pop_response
+        if response.is_a?(Array)
+          input_frames = response
+          response = input_frames.shift
+        end
         send_frame(response) if response
         read_frame if wait_io(:wait_readable, TICK)
       end
@@ -144,6 +149,7 @@ class RemoteAgentV2Websocket
       when "report" then enqueue(:report, message)
       when "command_receipt" then enqueue(:claim, message)
       when "output_chunk", "output_end" then enqueue(:output, message)
+      when "input_ack" then enqueue(:input_ack, message)
       else raise IOError
       end
     end
@@ -164,9 +170,14 @@ class RemoteAgentV2Websocket
         type, message = @work.pop
         case type
         when :commands
-          database { RemoteAgentV2.commands(@session, sent:) }.each do |command|
+          commands = database { RemoteAgentV2.commands(@session, sent:) }
+          commands.each do |command|
             @responses.push(command, true)
             sent << command.fetch("cancel_command_id") { command.fetch("execution_id") }
+          end
+          if commands.size < RemoteAgentV2::BATCH_SIZE
+            input = database { RemoteAgentV2.input_commands(@session) }
+            @responses.push(input, true) unless input.empty?
           end
         when :heartbeat
           database { RemoteAgentV2.heartbeat!(@session) }
@@ -179,6 +190,8 @@ class RemoteAgentV2Websocket
         when :output
           ack = database { RemoteAgentV2.ingest_output(@session, message) }
           @responses.push(ack, true)
+        when :input_ack
+          database { RemoteAgentV2.ingest_input(@session, message) }
         end
       end
     rescue RemoteAgentV2::Invalid

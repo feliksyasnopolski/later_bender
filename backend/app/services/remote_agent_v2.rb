@@ -8,10 +8,14 @@ class RemoteAgentV2
   MAX_ACTIVE = 8
   MAX_PILOT_EXECUTIONS = 128 # Retained claims are not garbage-collected in this slice.
   MAX_SPEC_BYTES = 4096
+  MAX_INPUT_BYTES = 64 * 1024
+  INPUT_PART_BYTES = 8 * 1024
+  INPUT_WINDOW = 10.seconds
   UUID = /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/
   REPORT_KEYS = %w[type generation report_id execution_id placement_id start_command_id spec_hash revision event].freeze
   RECEIPT_KEYS = %w[type generation execution_id command_id placement_id spec_hash receipt_id].freeze
-  NO_START_REASONS = { "not_started" => %w[lease_expired authority_lost cancelled], "failed_to_start" => %w[spawn_failed capture_open_failed], "unknown" => %w[agent_restarted wait_unconfirmed] }.freeze
+  INPUT_ACK_KEYS = %w[type generation input_id input_sequence execution_id command_id placement_id spec_hash receipt_id bytes_written complete].freeze
+  NO_START_REASONS = { "not_started" => %w[lease_expired authority_lost cancelled], "failed_to_start" => %w[spawn_failed capture_open_failed invalid_cwd], "unknown" => %w[agent_restarted wait_unconfirmed] }.freeze
   FINISHED_FIELDS = %w[exit_code finished_at output].freeze
   STOP_STATES = { "timeout" => "timed_out", "cancelled" => "cancelled", "agent_shutdown" => "exited" }.freeze
 
@@ -40,12 +44,15 @@ class RemoteAgentV2
     end
   end
 
-  def self.submit!(placement, argv:, timeout_seconds: nil)
-    raise Invalid unless argv.is_a?(Array) && argv.size.between?(1, 64) && argv.all? { |arg| arg.is_a?(String) && !arg.include?("\0") } &&
-      argv.first.start_with?("/")
+  def self.submit!(placement, command: nil, argv: nil, cwd: "/workspace", env: {}, stdin: nil, pty: false, interactive: false, timeout_seconds: nil, secret_env: nil)
+    raise Invalid unless secret_env.nil? || secret_env == {}
+    invocation = invocation!(command, argv)
+    raise Invalid unless valid_cwd?(cwd) && env.is_a?(Hash) && env.all? { |key, value| valid_text?(key) && !key.empty? && !key.include?("=") && valid_text?(value) }
+    raise Invalid unless [ true, false ].include?(pty) && [ true, false ].include?(interactive)
+    raise Invalid unless stdin.nil? || valid_text?(stdin, allow_nul: true)
     raise Invalid unless timeout_seconds.nil? || ((timeout_seconds.is_a?(Integer) || timeout_seconds.is_a?(Float)) && timeout_seconds.between?(0.001, 3600))
 
-    spec_json = JSON.generate({ "argv" => argv, "timeout_seconds" => timeout_seconds }.compact)
+    spec_json = JSON.generate({ invocation:, cwd:, env:, stdin:, pty:, interactive:, timeout_seconds: }.compact)
     raise Invalid if spec_json.bytesize > MAX_SPEC_BYTES
 
     agent = placement.remote_agent
@@ -53,7 +60,7 @@ class RemoteAgentV2
       require_pilot!(agent)
       placement.reload
       workspace = placement.workspace
-      raise Invalid unless pilot_placement?(placement, agent)
+      raise Invalid unless pilot_placement?(placement, agent) && workspace.credential_bindings.blank?
       executions = executions_for(agent)
       raise Invalid if executions.count >= MAX_PILOT_EXECUTIONS
 
@@ -63,13 +70,39 @@ class RemoteAgentV2
       workspace.with_lock do
         ref = "WSE-#{SecureRandom.hex(12)}"
         execution = workspace.workspace_executions.create!(ref:, sequence: workspace.workspace_executions.maximum(:sequence).to_i + 1,
-          state: "queued", invocation: { "kind" => "argv", "argv" => argv }, remote_spec: { "spec_json" => spec_json }, requested_timeout_seconds: timeout_seconds,
+          state: "queued", invocation:, cwd:, env:, remote_spec: { "spec_json" => spec_json }, requested_timeout_seconds: timeout_seconds,
           spec_hash: Digest::SHA256.hexdigest(spec_json), remote_operation_id: "WSOP-#{SecureRandom.hex(16)}",
           v2_admit_before: ADMISSION_WINDOW.from_now, stdout_handle: "#{ref}:stdout", stderr_handle: "#{ref}:stderr")
         append_event!(execution, "queued")
         execution
       end
     end
+  end
+
+  def self.invocation!(command, argv)
+    raise Invalid unless command.nil? ^ argv.nil?
+
+    if command
+      raise Invalid unless valid_text?(command)
+
+      { "kind" => "shell", "command" => command }
+    else
+      raise Invalid unless argv.is_a?(Array) && argv.size.between?(1, 64) && argv.all? { |arg| valid_text?(arg) } && !argv.first.empty?
+
+      { "kind" => "argv", "argv" => argv }
+    end
+  end
+
+  def self.valid_text?(value, allow_nul: false)
+    value.is_a?(String) && (value.ascii_only? || (value.encoding == Encoding::UTF_8 && value.valid_encoding?)) && (allow_nul || !value.include?("\0"))
+  end
+
+  def self.valid_cwd?(cwd)
+    return false unless valid_text?(cwd)
+    return true if cwd == "/workspace"
+
+    relative = Pathname.new(cwd.delete_prefix("/workspace/")).cleanpath.to_s
+    relative != ".." && !relative.start_with?("/", "../")
   end
 
   def self.cancel!(execution)
@@ -96,6 +129,109 @@ class RemoteAgentV2
     end
   end
 
+  # Pilot-only like submit!. A caller observes this operation's real outcome;
+  # creating the record does not acknowledge any bytes.
+  def self.input!(execution, data:)
+    raise Invalid unless data.is_a?(String) && data.bytesize <= MAX_INPUT_BYTES
+
+    agent = execution.workspace.remote_workspace_placement&.remote_agent
+    raise Invalid unless agent
+
+    agent.with_lock do
+      require_pilot!(agent)
+      target = executions_for(agent).find_by(id: execution.id)
+      raise Invalid unless accepts_input?(target)
+
+      session = agent.remote_agent_sessions.find_by(generation: agent.session_generation, disconnected_at: nil)
+      raise Invalid unless session&.v2_connected_at? && session.v2_journal_id? && session.v2_journal_id == target.v2_journal_id
+
+      operations = current_inputs!(agent, session.generation)
+      raise Invalid if operations.size >= MAX_ACTIVE || operations.any? { |operation| operation.spec["execution"] == target.ref }
+
+      spec = { "execution" => target.ref, "input_bytes" => Base64.strict_encode64(data) }
+      target.workspace.remote_workspace_operations.create!(operation_id: "WSOP-#{SecureRandom.hex(16)}", kind: "input_execution",
+        spec:, spec_hash: Digest::SHA256.hexdigest(JSON.generate(spec)), result: { "generation" => session.generation, "byte_size" => data.bytesize })
+    end
+  end
+
+  def self.input_commands(session)
+    with_session(session) do |agent|
+      operation = current_inputs!(agent, session.generation).find { |entry| entry.state == "pending" }
+      next [] unless operation
+
+      execution = executions_for(agent).find_by(ref: operation.spec.fetch("execution"))
+      unless accepts_input?(execution) && execution.v2_journal_id == session.v2_journal_id
+        settle_input!(operation, "not_written", bytes: 0)
+        next []
+      end
+
+      data = Base64.strict_decode64(operation.spec.fetch("input_bytes"))
+      # Commit before the socket sees any bytes. Neither a lost ACK nor a
+      # Rails or agent crash can make this operation eligible for dispatch again.
+      operation.update!(state: "running", spec: operation.spec.except("input_bytes"))
+      input_frames(session, execution, operation, data)
+    end
+  end
+
+  def self.ingest_input(session, message)
+    with_session(session) do |agent|
+      check_generation!(session, message)
+      raise Invalid unless message["type"] == "input_ack" && message.keys.sort == INPUT_ACK_KEYS.sort && message["input_sequence"].is_a?(Integer)
+
+      execution = assigned_execution!(agent, session, message, "command_id")
+      raise Invalid unless execution.v2_claim_receipt_id? && message["receipt_id"] == execution.v2_claim_receipt_id
+
+      operation = execution.workspace.remote_workspace_operations.find_by(id: message["input_sequence"], kind: "input_execution")
+      raise Invalid unless operation && operation.operation_id == message["input_id"] && operation.spec["execution"] == execution.ref && operation.result["generation"] == session.generation
+
+      next unless operation.state == "running" # Late or duplicate ACK; never revise a settled result.
+
+      size = operation.result.fetch("byte_size")
+      bytes, complete = message.values_at("bytes_written", "complete")
+      raise Invalid unless bytes.is_a?(Integer) && bytes.between?(0, size) && [ true, false ].include?(complete) &&
+        (complete ? bytes == size : bytes < size || size.zero?)
+
+      settle_input!(operation, complete ? "written" : bytes.zero? ? "not_written" : "partial", bytes:)
+    end
+  end
+
+  def self.accepts_input?(execution)
+    return false unless execution&.state == "running" && execution.v2_claim_receipt_id? && !execution.cancel_operation_id?
+
+    spec = JSON.parse(execution.remote_spec.fetch("spec_json"))
+    spec["pty"] == true || spec["interactive"] == true
+  end
+
+  def self.current_inputs!(agent, generation)
+    operations = RemoteWorkspaceOperation.joins(workspace: :remote_workspace_placement)
+      .where(workspaces: { remote_protocol_version: 2, user_id: agent.user_id }, remote_workspace_placements: { remote_agent_id: agent.id })
+      .where(kind: "input_execution", state: %w[pending running]).order(:id)
+    deadline = INPUT_WINDOW.ago
+    operations.select do |operation|
+      next true if generation && operation.result["generation"] == generation && operation.updated_at > deadline
+
+      pending = operation.state == "pending"
+      settle_input!(operation, pending ? "not_written" : "unknown", bytes: pending ? 0 : nil)
+      false
+    end
+  end
+
+  def self.settle_input!(operation, outcome, bytes:)
+    operation.update!(state: outcome == "written" ? "succeeded" : "failed", spec: operation.spec.except("input_bytes"),
+      result: operation.result.merge("outcome" => outcome, "bytes_written" => bytes))
+  end
+
+  def self.input_frames(session, execution, operation, data)
+    identity = { "type" => "input_execution", "generation" => session.generation, "journal_id" => session.v2_journal_id,
+      "execution_id" => execution.ref, "command_id" => execution.remote_operation_id, "spec_hash" => execution.spec_hash,
+      "placement_id" => execution.workspace.remote_workspace_placement.reporting_key, "receipt_id" => execution.v2_claim_receipt_id,
+      "input_id" => operation.operation_id, "input_sequence" => operation.id }
+    (0...[ data.bytesize, 1 ].max).step(INPUT_PART_BYTES).map do |offset|
+      part = data.byteslice(offset, INPUT_PART_BYTES)
+      identity.merge("input_offset" => offset, "input_bytes" => Base64.strict_encode64(part), "input_final" => offset + part.bytesize == data.bytesize)
+    end
+  end
+
   def self.attach!(session, journal_id: nil)
     with_session(session, attached: false) do
       raise Unauthorized if session.v2_connected_at? || (journal_id && !UUID.match?(journal_id))
@@ -109,7 +245,10 @@ class RemoteAgentV2
   end
 
   def self.disconnect!(session)
-    with_session(session) { session.update!(disconnected_at: Time.current) }
+    with_session(session) do |agent|
+      current_inputs!(agent, nil)
+      session.update!(disconnected_at: Time.current)
+    end
   rescue Unauthorized, ActiveRecord::RecordNotFound
     # Reauthentication or revocation already retired this session.
   end
@@ -378,5 +517,6 @@ class RemoteAgentV2
   end
 
   private_class_method :observation_for, :queued_state, :admission_for, :check_generation!, :assigned_execution!, :with_session,
-    :require_pilot!, :pilot_placement?, :executions_for, :cancellation_frames, :apply_report!, :parse_time, :valid_output?, :append_event!
+    :require_pilot!, :pilot_placement?, :executions_for, :cancellation_frames, :apply_report!, :parse_time, :valid_output?, :append_event!,
+    :invocation!, :valid_text?, :valid_cwd?, :accepts_input?, :current_inputs!, :settle_input!, :input_frames
 end

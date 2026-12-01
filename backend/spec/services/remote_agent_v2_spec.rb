@@ -40,6 +40,99 @@ RSpec.describe RemoteAgentV2 do
     expect { described_class.attach!(session) }.to raise_error(RemoteAgentV2::Unauthorized)
   end
 
+  it "records a Workspace-shaped invocation and rejects invalid or secret execution specs without queuing them" do
+    execution = described_class.submit!(placement, command: "cat", cwd: "/workspace/sub/../child", env: { "LABEL.extra" => "value" },
+      stdin: "hello\0world", pty: true, timeout_seconds: 0.75)
+    expect(execution).to have_attributes(invocation: { "kind" => "shell", "command" => "cat" }, cwd: "/workspace/sub/../child", env: { "LABEL.extra" => "value" }, secret_env_names: [])
+    expect(JSON.parse(execution.remote_spec.fetch("spec_json"))).to include("stdin" => "hello\0world", "pty" => true, "interactive" => false, "timeout_seconds" => 0.75)
+
+    [ { command: "cat", argv: [ "cat" ] }, { argv: [ "" ] }, { argv: [ "a", 1 ] }, { argv: [ "cat" ], cwd: "/tmp" },
+      { argv: [ "cat" ], cwd: "/workspace/../elsewhere" }, { argv: [ "cat" ], env: { "A=B" => "value" } },
+      { argv: [ "cat" ], env: { "A" => "a\0b" } }, { argv: [ "cat" ], stdin: "\xff".b }, { argv: [ "cat" ], pty: "true" },
+      { argv: [ "cat" ], stdin: "<" * described_class::MAX_SPEC_BYTES }, { argv: [ "cat" ], secret_env: { "TOKEN" => "never journal this" } } ].each do |invalid|
+      expect { described_class.submit!(placement, **invalid) }.to raise_error(RemoteAgentV2::Invalid)
+    end
+    placement.workspace.update!(credential_bindings: [ { kind: "env", env_name: "TOKEN", ref: "credential" } ])
+    expect { described_class.submit!(placement, argv: [ "cat" ]) }.to raise_error(RemoteAgentV2::Invalid)
+    expect(placement.workspace.workspace_executions.count).to eq(1)
+  end
+
+  context "with v2 stdin" do
+    let(:execution) { described_class.submit!(placement, argv: [ "cat" ], interactive: true) }
+    let(:session) { attach(agent, journal_id: journal) }
+
+    def confirm_start(execution, session)
+      frame = described_class.commands(session).find { |entry| entry["execution_id"] == execution.ref }
+      described_class.accept_claim(session, claim(frame))
+      described_class.ingest(session, started(execution, session))
+    end
+
+    def input_ack(frame, bytes_written:, complete:)
+      frame.except("journal_id", "input_offset", "input_final", "input_bytes").merge("type" => "input_ack", "bytes_written" => bytes_written, "complete" => complete)
+    end
+
+    it "dispatches bounded binary input once and commits only a matching actual write count" do
+      confirm_start(execution, session)
+      max = described_class::MAX_INPUT_BYTES
+      expect { described_class.input!(execution, data: "x" * (max + 1)) }.to raise_error(RemoteAgentV2::Invalid)
+      data = "\xff\0".b * (max / 2)
+      op = described_class.input!(execution, data:)
+      expect(op).to have_attributes(state: "pending", result: { "generation" => session.generation, "byte_size" => max })
+      expect { described_class.input!(execution, data: "later") }.to raise_error(RemoteAgentV2::Invalid)
+
+      frames = described_class.input_commands(session)
+      expect(frames.size).to eq(8)
+      expect(frames.map { |frame| frame["input_offset"] }).to eq((0...max).step(described_class::INPUT_PART_BYTES).to_a)
+      expect(frames.map { |frame| Base64.strict_decode64(frame.fetch("input_bytes")) }.join).to eq(data)
+      expect(frames.select { |frame| frame["input_final"] }).to eq([ frames.last ])
+      expect(frames.all? { |frame| JSON.generate(frame).bytesize < 16 * 1024 }).to be(true)
+      expect(described_class.input_commands(session)).to be_empty
+      expect(op.reload).to have_attributes(state: "running", spec: { "execution" => execution.ref })
+
+      ack = input_ack(frames.last, bytes_written: 4096, complete: false)
+      %w[execution_id command_id placement_id spec_hash receipt_id input_id input_sequence].each do |key|
+        expect { described_class.ingest_input(session, ack.merge(key => "wrong")) }.to raise_error(RemoteAgentV2::Invalid)
+      end
+      expect { described_class.ingest_input(session, ack.merge("complete" => true)) }.to raise_error(RemoteAgentV2::Invalid)
+      described_class.ingest_input(session, ack)
+      expect(op.reload).to have_attributes(state: "failed", result: include("outcome" => "partial", "bytes_written" => 4096))
+      described_class.ingest_input(session, ack.merge("bytes_written" => max, "complete" => true))
+      expect(op.reload.result).to include("outcome" => "partial", "bytes_written" => 4096)
+    end
+
+    it "distinguishes never dispatched input from an ambiguous write after generation replacement" do
+      confirm_start(execution, session)
+      dispatched = described_class.input!(execution, data: "maybe once")
+      frame = described_class.input_commands(session).sole
+      peer = described_class.submit!(placement, command: "read line", pty: true)
+      confirm_start(peer, session)
+      pending = described_class.input!(peer, data: "never delivered")
+
+      replacement = attach(agent, journal_id: journal)
+      expect(described_class.input_commands(replacement)).to be_empty
+      expect(dispatched.reload).to have_attributes(state: "failed", result: include("outcome" => "unknown", "bytes_written" => nil))
+      expect(pending.reload).to have_attributes(state: "failed", result: include("outcome" => "not_written", "bytes_written" => 0))
+      expect(pending.spec).to eq("execution" => peer.ref)
+      ack = input_ack(frame, bytes_written: 10, complete: true)
+      expect { described_class.ingest_input(session, ack) }.to raise_error(RemoteAgentV2::Unauthorized)
+      expect { described_class.ingest_input(replacement, ack.merge("generation" => replacement.generation)) }.to raise_error(RemoteAgentV2::Invalid)
+
+      new_input = described_class.input!(execution, data: "fresh")
+      expect(described_class.input_commands(replacement).sole).to include("input_id" => new_input.operation_id)
+    end
+
+    it "rejects non-interactive executions and retires a cancelled, undispatched write without delivery" do
+      non_interactive = described_class.submit!(placement, argv: [ "cat" ], stdin: "one shot")
+      confirm_start(non_interactive, session)
+      expect { described_class.input!(non_interactive, data: "later") }.to raise_error(RemoteAgentV2::Invalid)
+      confirm_start(execution, session)
+      operation = described_class.input!(execution, data: "later")
+      described_class.cancel!(execution)
+      expect(described_class.input_commands(session)).to be_empty
+      expect(operation.reload).to have_attributes(state: "failed", result: include("outcome" => "not_written", "bytes_written" => 0))
+    end
+  end
+
   it "does not reoffer potentially delivered work and distinguishes unknown from never offered" do
     offered = execution
     never_offered = described_class.submit!(placement, argv: [ "/bin/true" ])
