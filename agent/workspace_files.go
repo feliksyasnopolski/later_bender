@@ -23,9 +23,8 @@ import (
 )
 
 const (
-	workspaceReadLimit  = 16 * 1024
-	transferPrefix      = ".later-bender-transfer-"
-	fileTransferTimeout = 15 * time.Minute
+	workspaceReadLimit = 16 * 1024
+	transferPrefix     = ".later-bender-transfer-"
 )
 
 type workspaceFileError string
@@ -58,8 +57,6 @@ func remoteFileOperation(ctx context.Context, c *Client, store Store, op Operati
 		return nil, err
 	}
 	defer root.Close()
-	ctx, cancel := context.WithTimeout(ctx, fileTransferTimeout)
-	defer cancel()
 	if op.Type == "put_file" {
 		return importWorkspaceFile(ctx, c, root, name, op)
 	}
@@ -337,7 +334,7 @@ func (c *Client) fileTransferHTTP() *http.Client {
 		client = http.DefaultClient
 	}
 	copy := *client
-	copy.Timeout = fileTransferTimeout
+	copy.Timeout = 0
 	copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &copy
 }

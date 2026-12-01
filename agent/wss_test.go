@@ -288,11 +288,11 @@ func TestWorkspaceFileUploadUsesScopedHTTPS(t *testing.T) {
 	}
 }
 
-func TestFileTransfersUseTimeoutLongerThanDefaultAgentRequestTimeout(t *testing.T) {
+func TestFileTransfersHaveNoTotalHTTPClientTimeout(t *testing.T) {
 	client := &Client{HTTP: &http.Client{Timeout: 20 * time.Second}}
 	transfer := client.fileTransferHTTP()
-	if transfer.Timeout < 20*time.Second || transfer.Timeout != fileTransferTimeout {
-		t.Fatalf("file transfer timeout = %s, want %s", transfer.Timeout, fileTransferTimeout)
+	if transfer.Timeout != 0 {
+		t.Fatalf("file transfer timeout = %s, want no total timeout", transfer.Timeout)
 	}
 	if client.HTTP.Timeout != 20*time.Second {
 		t.Fatal("file transfer timeout mutation leaked into ordinary API client")
