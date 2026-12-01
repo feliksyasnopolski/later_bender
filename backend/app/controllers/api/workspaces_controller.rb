@@ -64,6 +64,13 @@ module Api
     def show = render json: full(@workspace)
 
     def destroy
+      if @workspace.remote_protocol_version == 2
+        placement = RemoteAgentV2.destroy!(@workspace.remote_workspace_placement)
+        return render json: { ref: @workspace.ref, destroyed: true } if placement.state == "destroyed"
+
+        return render json: { ref: @workspace.ref, destroyed: false, state: "stopping" }, status: :accepted
+      end
+
       if (placement = @workspace.remote_workspace_placement)
         raise WorkspaceRunnerClient::Unavailable.new("Remote Workspace target is offline", code: "workspace_unavailable") unless placement.remote_agent.online?
 
@@ -497,7 +504,7 @@ module Api
     end
     def set_workspace
       scope = current_user.workspaces
-      scope = scope.legacy unless %w[execution output].include?(action_name)
+      scope = scope.legacy unless %w[destroy execution output].include?(action_name)
       @workspace = scope.find_by_public_ref(params[:ref] || params[:workspace_ref]) || raise(ActiveRecord::RecordNotFound)
     end
 

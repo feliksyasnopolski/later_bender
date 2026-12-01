@@ -7,6 +7,8 @@ class RemoteAgentV2Websocket
   MAX_FRAME = 16 * 1024
   PING_INTERVAL = 5
   PONG_DEADLINE = 15
+  CLEANUP_REPLY_DEADLINE = 12
+  CLEANUP_RETRY_INTERVAL = 5
   TICK = 0.05
 
   def initialize(app)
@@ -150,6 +152,7 @@ class RemoteAgentV2Websocket
       when "command_receipt" then enqueue(:claim, message)
       when "output_chunk", "output_end" then enqueue(:output, message)
       when "input_ack" then enqueue(:input_ack, message)
+      when "cleanup_result" then enqueue(:cleanup, message)
       else raise IOError
       end
     end
@@ -166,6 +169,8 @@ class RemoteAgentV2Websocket
 
     def process_work
       sent = []
+      cleanup = nil
+      retry_after = {}
       until @work.closed?
         type, message = @work.pop
         case type
@@ -176,6 +181,17 @@ class RemoteAgentV2Websocket
             sent << command.fetch("cancel_command_id") { command.fetch("execution_id") }
           end
           if commands.size < RemoteAgentV2::BATCH_SIZE
+            now = monotonic
+            raise IOError if cleanup && now >= cleanup.fetch(:deadline)
+
+            unless cleanup
+              retry_after.delete_if { |_, deadline| now >= deadline }
+              command = database { RemoteAgentV2.cleanup_command(@session, skip: retry_after.keys) }
+              if command
+                cleanup = { command:, deadline: now + CLEANUP_REPLY_DEADLINE }
+                @responses.push(command, true)
+              end
+            end
             input = database { RemoteAgentV2.input_commands(@session) }
             @responses.push(input, true) unless input.empty?
           end
@@ -192,6 +208,10 @@ class RemoteAgentV2Websocket
           @responses.push(ack, true)
         when :input_ack
           database { RemoteAgentV2.ingest_input(@session, message) }
+        when :cleanup
+          database { RemoteAgentV2.ingest_cleanup(@session, message, cleanup&.fetch(:command)) }
+          retry_after[message.fetch("destroy_command_id")] = monotonic + CLEANUP_RETRY_INTERVAL if message["outcome"] == "pending"
+          cleanup = nil
         end
       end
     rescue RemoteAgentV2::Invalid

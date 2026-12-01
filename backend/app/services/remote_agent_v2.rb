@@ -18,6 +18,7 @@ class RemoteAgentV2
   NO_START_REASONS = { "not_started" => %w[lease_expired authority_lost cancelled], "failed_to_start" => %w[spawn_failed capture_open_failed invalid_cwd], "unknown" => %w[agent_restarted wait_unconfirmed] }.freeze
   FINISHED_FIELDS = %w[exit_code finished_at output].freeze
   STOP_STATES = { "timeout" => "timed_out", "cancelled" => "cancelled", "agent_shutdown" => "exited" }.freeze
+  STOPPED_STATES = %w[not_started failed_to_start exited timed_out cancelled].freeze
 
   # Pilot enrollment, admission and cancellation are operator-only. Public
   # reads can address spawn-confirmed evidence through the existing routes.
@@ -127,6 +128,92 @@ class RemoteAgentV2
       end
       target
     end
+  end
+
+  def self.destroy!(placement)
+    agent = placement.remote_agent
+    agent.with_lock do
+      placement.reload
+      next placement if placement.operation_kind == "destroy"
+      raise Invalid unless pilot_placement?(placement, agent)
+
+      workspace = placement.workspace
+      placement.update!(operation_kind: "destroy", operation_id: "WSOP-#{SecureRandom.hex(16)}", state: "cleanup_pending")
+      workspace.update!(state: "stopping")
+      workspace.append_event!("workspace_destroy_requested", { "operation_id" => placement.operation_id })
+      workspace.remote_workspace_operations.where(kind: "input_execution", state: "pending").each do |operation|
+        settle_input!(operation, "not_written", bytes: 0)
+      end
+
+      # This lock also guards grant issuance. A journal-bound offer without
+      # a grant can be settled here; pre-handshake offers had no such fence.
+      workspace.workspace_executions.where(state: %w[queued running]).each do |execution|
+        execution.cancel_operation_id ||= "WSOP-#{SecureRandom.hex(16)}"
+        if execution.state == "queued" && !execution.v2_claim_receipt_id? && !unbound_offer?(execution)
+          execution.update!(state: "not_started")
+          append_event!(execution, execution.state)
+        else
+          execution.save!
+        end
+      end
+
+      executions = workspace.workspace_executions
+      unless executions.where.not(v2_claim_receipt_id: nil).or(executions.where.not(v2_offered_at: nil).where(v2_journal_id: nil)).exists?
+        # No start authority was ever issued, so no v2 worker could have
+        # created a root (including during preflight).
+        confirm_cleanup!(placement)
+      end
+      placement
+    end
+  end
+
+  def self.cleanup_command(session, skip: [])
+    return unless session.v2_journal_id
+
+    with_session(session) do |agent|
+      placement = cleanup_eligible(agent, session.v2_journal_id).where.not(operation_id: skip).order(:id).first
+      next unless placement
+
+      { "type" => "cleanup_workspace", "generation" => session.generation, "journal_id" => session.v2_journal_id,
+        "placement_id" => placement.reporting_key, "destroy_command_id" => placement.operation_id }
+    end
+  end
+
+  def self.ingest_cleanup(session, message, command)
+    with_session(session) do |agent|
+      check_generation!(session, message)
+      outcome = message["outcome"]
+      raise Invalid unless command && %w[confirmed pending].include?(outcome) &&
+        message == command.merge("type" => "cleanup_result", "outcome" => outcome)
+
+      placement = cleanup_eligible(agent, session.v2_journal_id).find_by(reporting_key: command.fetch("placement_id"), operation_id: command.fetch("destroy_command_id"))
+      raise Invalid unless placement
+
+      confirm_cleanup!(placement) if outcome == "confirmed"
+    end
+  end
+
+  def self.cleanup_eligible(agent, journal_id)
+    placements = agent.remote_workspace_placements.joins(:workspace).where(workspaces: { user_id: agent.user_id, remote_protocol_version: 2 },
+      executor: "native", operation_kind: "destroy", state: "cleanup_pending").where.not(reporting_key: nil)
+    executions = WorkspaceExecution.where(workspace_id: placements.select(:workspace_id))
+    grants = executions.where.not(v2_claim_receipt_id: nil)
+    unknown = executions.where.not(state: STOPPED_STATES)
+      .or(executions.where.not(v2_offered_at: nil).where(v2_journal_id: nil))
+      .or(grants.where.not(v2_journal_id: journal_id))
+    # A replacement journal cannot safely clean data owned by a different
+    # one. Public destroy stays pending if proof is incomplete or split.
+    placements.where(workspace_id: grants.where(v2_journal_id: journal_id).select(:workspace_id))
+      .where.not(workspace_id: unknown.select(:workspace_id))
+  end
+
+  def self.unbound_offer?(execution)
+    execution.v2_offered_at? && !execution.v2_journal_id?
+  end
+
+  def self.confirm_cleanup!(placement)
+    placement.update!(state: "destroyed")
+    placement.workspace.append_event!("workspace_cleanup_confirmed", { "operation_id" => placement.operation_id })
   end
 
   # Pilot-only like submit!. A caller observes this operation's real outcome;
@@ -258,7 +345,8 @@ class RemoteAgentV2
       now = Time.current
       executions = executions_for(agent)
       cancels = cancellation_frames(executions, session, sent)
-      candidates = executions.where(state: "queued", v2_claim_conflict: false, cancel_operation_id: nil).where("v2_admit_before > ?", now).where.not(ref: sent)
+      candidates = executions.where(remote_workspace_placements: { state: "ready" })
+        .where(state: "queued", v2_claim_conflict: false, cancel_operation_id: nil).where("v2_admit_before > ?", now).where.not(ref: sent)
       unoffered = candidates.where(v2_offered_at: nil)
       # Stage 3 had no claim handshake, so an offer without a journal ID can
       # never be replayed. A Stage 4 offer is bound before the socket sees it.
@@ -288,6 +376,8 @@ class RemoteAgentV2
       raise Invalid unless execution.v2_journal_id
 
       ack = message.slice("generation", "execution_id", "command_id", "receipt_id").merge("type" => "command_ack")
+      next ack.merge("disposition" => "cancelled") unless execution.workspace.remote_workspace_placement.state == "ready"
+
       if execution.v2_claim_conflict? || (execution.v2_claim_receipt_id && execution.v2_claim_receipt_id != receipt)
         execution.update!(v2_claim_conflict: true) unless execution.v2_claim_conflict?
         next ack.merge("disposition" => "conflict")
@@ -448,8 +538,8 @@ class RemoteAgentV2
 
   def self.executions_for(agent)
     WorkspaceExecution.joins(workspace: :remote_workspace_placement)
-      .where(workspaces: { remote_protocol_version: 2, user_id: agent.user_id, state: "ready" },
-        remote_workspace_placements: { remote_agent_id: agent.id, executor: "native", state: "ready" }).where.not(remote_workspace_placements: { reporting_key: nil })
+      .where(workspaces: { remote_protocol_version: 2, user_id: agent.user_id },
+        remote_workspace_placements: { remote_agent_id: agent.id, executor: "native", state: %w[ready cleanup_pending destroyed] }).where.not(remote_workspace_placements: { reporting_key: nil })
   end
 
   def self.cancellation_frames(executions, session, sent)
@@ -518,5 +608,6 @@ class RemoteAgentV2
 
   private_class_method :observation_for, :queued_state, :admission_for, :check_generation!, :assigned_execution!, :with_session,
     :require_pilot!, :pilot_placement?, :executions_for, :cancellation_frames, :apply_report!, :parse_time, :valid_output?, :append_event!,
-    :invocation!, :valid_text?, :valid_cwd?, :accepts_input?, :current_inputs!, :settle_input!, :input_frames
+    :invocation!, :valid_text?, :valid_cwd?, :accepts_input?, :current_inputs!, :settle_input!, :input_frames,
+    :cleanup_eligible, :unbound_offer?, :confirm_cleanup!
 end

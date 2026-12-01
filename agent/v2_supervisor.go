@@ -11,26 +11,29 @@ import (
 const v2ProcessSlots = 8
 
 type v2ExecutionJob struct {
-	pending *v2Offer
-	stopped chan struct{}
-	input   *v2InputMailbox
+	placement string
+	pending   *v2Offer
+	stopped   chan struct{}
+	input     *v2InputMailbox
 }
 
 // The socket queues work without touching disk or waiting for the OS. There is
 // at most one owner per journal claim, including during preflight. A new
 // generation can replace a pending grant while an old one unwinds.
 type v2Supervisor struct {
-	ctx     context.Context
-	journal *v2Journal
-	fail    func(error)
-	slots   chan struct{}
-	workers sync.WaitGroup
-	mu      sync.Mutex
-	jobs    map[string]*v2ExecutionJob
+	ctx      context.Context
+	journal  *v2Journal
+	fail     func(error)
+	slots    chan struct{}
+	cleanups chan v2CleanupRequest
+	workers  sync.WaitGroup
+	mu       sync.Mutex
+	jobs     map[string]*v2ExecutionJob
 }
 
 func newV2Supervisor(ctx context.Context, journal *v2Journal, fail func(error)) *v2Supervisor {
-	return &v2Supervisor{ctx: ctx, journal: journal, fail: fail, slots: make(chan struct{}, v2ProcessSlots), jobs: make(map[string]*v2ExecutionJob)}
+	return &v2Supervisor{ctx: ctx, journal: journal, fail: fail, slots: make(chan struct{}, v2ProcessSlots),
+		cleanups: make(chan v2CleanupRequest, 1), jobs: make(map[string]*v2ExecutionJob)}
 }
 
 func v2Stopped(stopped <-chan struct{}) bool {
@@ -50,7 +53,7 @@ func (s *v2Supervisor) queue(offer v2Offer, cancel bool) {
 	if job == nil {
 		// Only durable claims reach this point, so the journal also bounds
 		// the number of owners waiting for a slot.
-		job = &v2ExecutionJob{stopped: make(chan struct{}), input: newV2InputMailbox()}
+		job = &v2ExecutionJob{placement: offer.claim.Command.PlacementID, stopped: make(chan struct{}), input: newV2InputMailbox()}
 		s.jobs[ref] = job
 		s.workers.Add(1)
 		go s.run(ref, job)
@@ -59,6 +62,17 @@ func (s *v2Supervisor) queue(offer v2Offer, cancel bool) {
 		close(job.stopped)
 	}
 	job.pending = &offer
+}
+
+func (s *v2Supervisor) ownsPlacement(placement string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, job := range s.jobs {
+		if job.placement == placement {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *v2Supervisor) queueInput(ref string, request v2InputRequest) {

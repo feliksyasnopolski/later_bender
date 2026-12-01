@@ -26,6 +26,7 @@ const (
 type v2Frame struct {
 	v2Command
 	v2OutputACK
+	DestroyID     string    `json:"destroy_command_id"`
 	Type          string    `json:"type"`
 	Kind          string    `json:"kind"`
 	Generation    int64     `json:"generation"`
@@ -68,9 +69,15 @@ func runV2(ctx context.Context, client *Client, store Store, identity *Identity)
 	}
 	supervisor := newV2Supervisor(ctx, journal, fail)
 	var workers sync.WaitGroup
-	workers.Add(2)
+	workers.Add(3)
 	go v2Worker(ctx, &workers, commands, journal.claim, fail)
 	go v2Worker(ctx, &workers, acks, journal.acknowledge, fail)
+	go v2Worker(ctx, &workers, supervisor.cleanups, func(request v2CleanupRequest) error {
+		if request.socket.Err() == nil {
+			request.reply(supervisor.cleanup(request.socket, request.command))
+		}
+		return nil
+	}, fail)
 	defer func() {
 		cancel()
 		workers.Wait()
@@ -198,6 +205,7 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 	var claimSentAt time.Time
 	var input v2InputAssembly
 	inputReplies := make(chan v2InputACK, v2ProcessSlots*2)
+	cleanupReplies := make(chan v2CleanupResult, 1)
 	for socket.Err() == nil {
 		if ackQueued && journal.acked(pending) {
 			pending, ackQueued = v2Report{}, false
@@ -242,6 +250,11 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 		case err := <-outputErrors:
 			return err
 		case reply := <-inputReplies:
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+			if err := conn.WriteJSON(reply); err != nil {
+				return err
+			}
+		case reply := <-cleanupReplies:
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			if err := conn.WriteJSON(reply); err != nil {
 				return err
@@ -298,6 +311,22 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 					if target, ok := journal.boundClaim(frame); ok {
 						supervisor.queue(v2Offer{claim: target}, true)
 					}
+				}
+			case "cleanup_workspace":
+				if frame.JournalID != journal.id || !v2UUID.MatchString(frame.PlacementID) || !wssOperationID.MatchString(frame.DestroyID) {
+					return v2ProtocolError{"invalid v2 cleanup command"}
+				}
+				command := v2Cleanup{frame.PlacementID, frame.DestroyID}
+				reply := func(outcome string) {
+					select {
+					case cleanupReplies <- v2CleanupResult{command, "cleanup_result", ready.Generation, journal.id, outcome}:
+					default: // Rails times out and replays the durable request.
+					}
+				}
+				select {
+				case supervisor.cleanups <- v2CleanupRequest{socket, command, reply}:
+				default:
+					reply("pending")
 				}
 			case "input_execution":
 				if frame.JournalID != journal.id {

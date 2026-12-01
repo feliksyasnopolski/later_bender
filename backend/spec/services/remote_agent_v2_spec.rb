@@ -146,6 +146,65 @@ RSpec.describe RemoteAgentV2 do
     expect(described_class.projection(never_offered)).to include(state: "not_started", observation: "confirmed")
   end
 
+  it "fences ungranted offers, retains granted starts and confirms cleanup only from the bound journal" do
+    granted = execution
+    offered = described_class.submit!(placement, argv: [ "true" ])
+    session = attach(agent, journal_id: journal)
+    grant, late = described_class.commands(session).map { |command| claim(command) }
+    expect(described_class.accept_claim(session, grant)).to include("disposition" => "authorized")
+
+    destroy = described_class.destroy!(placement)
+    operation_id = destroy.operation_id
+    expect(destroy).to have_attributes(state: "cleanup_pending")
+    expect(described_class.destroy!(placement).operation_id).to eq(operation_id)
+    expect { described_class.submit!(placement, argv: [ "true" ]) }.to raise_error(RemoteAgentV2::Invalid)
+    expect(described_class.accept_claim(session, late)).to include("disposition" => "cancelled")
+    expect(offered.reload).to have_attributes(state: "not_started", v2_claim_receipt_id: nil)
+    expect(described_class.commands(session)).to contain_exactly(include("type" => "cancel_execution", "receipt_id" => grant["receipt_id"]))
+    expect(described_class.cleanup_command(session)).to be_nil
+
+    # A grant that won the lock can still report a real spawn after destroy.
+    spawn = started(granted, session)
+    described_class.ingest(session, spawn)
+    expect(described_class.cleanup_command(session)).to be_nil
+    manifest = %w[stderr stdout].index_with { { "retained_bytes" => 0, "truncated" => false, "capture_failed" => false } }
+    finished = spawn.except("started_at").merge("event" => "finished", "revision" => 2, "report_id" => SecureRandom.uuid,
+      "finished_at" => Time.current.iso8601(6), "exit_code" => 0, "output" => manifest)
+    described_class.ingest(session, finished)
+    command = described_class.cleanup_command(session)
+    expect(command).to include("destroy_command_id" => operation_id, "journal_id" => journal)
+
+    stranger = attach(agent, journal_id: SecureRandom.uuid)
+    expect(described_class.cleanup_command(stranger)).to be_nil
+    expect { described_class.ingest_cleanup(session, command.merge("type" => "cleanup_result", "outcome" => "confirmed"), command) }.to raise_error(RemoteAgentV2::Unauthorized)
+    replacement = attach(agent, journal_id: journal)
+    cleanup = described_class.cleanup_command(replacement)
+    expect(cleanup).to eq(command.merge("generation" => replacement.generation))
+    receipt = cleanup.merge("type" => "cleanup_result", "outcome" => "pending")
+    described_class.ingest_cleanup(replacement, receipt, cleanup)
+    expect(placement.reload.state).to eq("cleanup_pending")
+    described_class.ingest_cleanup(replacement, receipt.merge("outcome" => "confirmed"), cleanup)
+    expect(described_class.destroy!(placement)).to have_attributes(state: "destroyed", operation_id:)
+    expect(described_class.ingest(replacement, finished.merge("generation" => replacement.generation))).to include("disposition" => "committed")
+    expect(granted.remote_execution_reports.count).to eq(2)
+    expect(placement.workspace.workspace_events.where(kind: %w[workspace_destroy_requested workspace_cleanup_confirmed]).count).to eq(2)
+  end
+
+  it "settles a destroy without grants even while offline, but preserves an ambiguous pre-handshake offer" do
+    execution
+    legacy_offer = described_class.commands(attach(agent)).sole
+    expect(legacy_offer).to include("execution_id" => execution.ref)
+    clean = described_class.provision!(agent)
+    queued = described_class.submit!(clean, argv: [ "true" ])
+    expect(described_class.destroy!(clean).state).to eq("destroyed")
+    expect(queued.reload.state).to eq("not_started")
+
+    expect(described_class.destroy!(placement).state).to eq("cleanup_pending")
+    execution.reload.update!(v2_admit_before: 1.second.ago)
+    expect(described_class.projection(execution)).to include(state: "unknown")
+    expect(described_class.cleanup_command(attach(agent, journal_id: journal))).to be_nil
+  end
+
   it "rejects gaps, conflicting revisions and IDs, and terminal regression" do
     execution
     session = attach(agent)
