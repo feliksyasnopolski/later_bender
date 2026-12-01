@@ -97,7 +97,7 @@ RSpec.describe "Workspace execution observation", type: :request do
   it "bounds native execution output chunks and advances byte cursors" do
     controller = Api::WorkspacesController.new
     bytes = "x" * (32 * 1024 + 17)
-    execution = Struct.new(:stdout_data, :state, :ref).new(bytes, "exited", "WSE-native-output")
+    execution = WorkspaceExecution.new(stdout_data: bytes, state: "exited", ref: "WSE-native-output")
 
     first = controller.send(:remote_output, execution, { "stream" => "stdout", "format" => "text" })
     expect(first.fetch("data").bytesize).to eq(16 * 1024)
@@ -118,13 +118,13 @@ RSpec.describe "Workspace execution observation", type: :request do
 
   it "auto-detects text and binary output when format is omitted" do
     controller = Api::WorkspacesController.new
-    text_execution = Struct.new(:stdout_data, :state, :ref).new("hello from REPL\n", "exited", "WSE-auto-text")
+    text_execution = WorkspaceExecution.new(stdout_data: "hello from REPL\n", state: "exited", ref: "WSE-auto-text")
     text_result = controller.send(:remote_output, text_execution, { "stream" => "stdout" })
     expect(text_result.fetch("format")).to eq("text")
     expect(text_result.fetch("data")).to eq("hello from REPL\n")
 
     binary = "\xFF\x00\x10".b
-    binary_execution = Struct.new(:stdout_data, :state, :ref).new(binary, "exited", "WSE-auto-binary")
+    binary_execution = WorkspaceExecution.new(stdout_data: binary, state: "exited", ref: "WSE-auto-binary")
     binary_result = controller.send(:remote_output, binary_execution, { "stream" => "stdout" })
     expect(binary_result.fetch("format")).to eq("base64")
     expect(binary_result.fetch("data")).to eq(Base64.strict_encode64(binary))
@@ -132,14 +132,8 @@ RSpec.describe "Workspace execution observation", type: :request do
 
   it "waits for a short native output burst to settle before reading" do
     controller = Api::WorkspacesController.new
-    execution_class = Class.new do
-      attr_accessor :stdout_data, :state, :ref
-      def reload = self
-    end
-    execution = execution_class.new
-    execution.stdout_data = ""
-    execution.state = "running"
-    execution.ref = "WSE-native-settle"
+    execution = WorkspaceExecution.new(stdout_data: "", state: "running", ref: "WSE-native-settle")
+    allow(execution).to receive(:reload).and_return(execution)
     writer = Thread.new do
       sleep 0.05
       execution.stdout_data = "echo\n"
@@ -152,6 +146,31 @@ RSpec.describe "Workspace execution observation", type: :request do
     expect(result.fetch("data")).to eq("echo\nresult\n")
     expect(result.fetch("next_cursor")).to eq("12")
     expect(result.fetch("stream_complete")).to be(false)
+  end
+
+  it "keeps unavailable pilot output distinct from a complete stream without exposing pilot mutations" do
+    agent = @user.remote_agents.create!(name: "Output pilot", platform: "linux", architecture: "amd64", supported_executors: [ "native" ],
+      public_key: Base64.strict_encode64(Ed25519::SigningKey.generate.verify_key.to_bytes))
+    RemoteAgentV2.enable!(agent)
+    placement = RemoteAgentV2.provision!(agent)
+    execution = RemoteAgentV2.submit!(placement, argv: [ "/bin/true" ])
+    path = "/api/workspace-executions/#{execution.ref}"
+    get path, headers: json_headers(@raw_token)
+    expect(response).to have_http_status(:not_found)
+
+    execution.update!(state: "unknown", started_at: Time.current, stdout_data: "partial")
+    post "#{path}/output", params: { stream: "stdout" }.to_json, headers: json_headers(@raw_token)
+    expect(response).to have_http_status(:ok)
+    expect(json_body).to include("state" => "lost", "data" => "partial", "next_cursor" => nil, "stream_complete" => false)
+    get path, headers: json_headers(@raw_token)
+    expect(json_body).to include("state" => "lost", "stdout" => include("inline_complete" => false, "next_cursor" => nil))
+
+    other = User.create!(username: "unrelated-observer", password: "password123")
+    _token, other_token = ApiToken.issue!(user: other, name: "other test")
+    post "#{path}/output", params: { stream: "stdout" }.to_json, headers: json_headers(other_token)
+    expect(response).to have_http_status(:not_found)
+    post "#{path}/cancel", params: {}.to_json, headers: json_headers(@raw_token)
+    expect(response).to have_http_status(:not_found)
   end
 
   it "allocates compact public refs per user while keeping runner handles internal" do

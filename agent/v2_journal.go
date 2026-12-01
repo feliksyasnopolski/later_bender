@@ -46,11 +46,13 @@ type v2Report struct {
 }
 
 type v2Entry struct {
-	Command     v2Command  `json:"command"`
-	ReceiptID   string     `json:"receipt_id,omitempty"`
-	SpawnIntent bool       `json:"spawn_intent,omitempty"`
-	Reports     []v2Report `json:"reports"`
-	Acked       int        `json:"acked_revision"`
+	Command     v2Command         `json:"command"`
+	ReceiptID   string            `json:"receipt_id,omitempty"`
+	SpawnIntent bool              `json:"spawn_intent,omitempty"`
+	Reports     []v2Report        `json:"reports"`
+	Acked       int               `json:"acked_revision"`
+	OutputSHA   map[string]string `json:"output_sha256,omitempty"`
+	OutputDone  map[string]bool   `json:"output_done,omitempty"`
 }
 
 type v2Journal struct {
@@ -276,6 +278,12 @@ func (j *v2Journal) append(ref string, report v2Report) error {
 	report.ReportID = id
 	report.Revision = len(entry.Reports) + 1
 	entry.Reports = append(append([]v2Report(nil), entry.Reports...), report)
+	if report.Event == "finished" {
+		entry.OutputSHA = make(map[string]string, 2)
+		for name, stream := range report.Output {
+			entry.OutputSHA[name] = stream.checksum
+		}
+	}
 	return j.save(entry)
 }
 

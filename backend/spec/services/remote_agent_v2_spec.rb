@@ -186,4 +186,89 @@ RSpec.describe RemoteAgentV2 do
     expect(described_class.commands(current)).to be_empty
     expect(described_class.ingest(current, started(execution, current))).to include("type" => "report_ack")
   end
+
+  context "with v2 output" do
+    let(:session) do
+      execution
+      attached = attach(agent, journal_id: journal)
+      described_class.accept_claim(attached, claim(described_class.commands(attached).sole))
+      described_class.ingest(attached, started(execution, attached))
+      attached
+    end
+
+    def output_frame(type, stream = "stdout", **fields)
+      started(execution, session).slice("generation", "execution_id", "start_command_id", "placement_id", "spec_hash")
+        .merge("type" => type, "stream" => stream).merge(fields.stringify_keys)
+    end
+
+    def chunk(offset, bytes)
+      output_frame("output_chunk", offset:, data: Base64.strict_encode64(bytes))
+    end
+
+    def finish_with(retained_bytes, capture_failed: false, truncated: false)
+      streams = {
+        "stdout" => { "retained_bytes" => retained_bytes, "capture_failed" => capture_failed, "truncated" => truncated },
+        "stderr" => { "retained_bytes" => 0, "capture_failed" => false, "truncated" => false }
+      }
+      report = started(execution, session).except("started_at").merge("event" => "finished", "revision" => 2,
+        "finished_at" => Time.current.iso8601(6), "exit_code" => 7, "output" => streams)
+      expect(described_class.ingest(session, report)).to include("type" => "report_ack")
+    end
+
+    it "accepts identical byte overlap, returns the durable cursor on replay, and rejects gaps or conflicting bytes" do
+      bytes = "\x00\xFF\xC3\xA9".b
+      first = chunk(0, bytes)
+      expect(described_class.ingest_output(session, first)).to include("disposition" => "committed", "offset" => 0, "byte_count" => 4, "next_offset" => 4)
+      expect(described_class.ingest_output(session, chunk(2, bytes.byteslice(2..) + "end"))).to include("disposition" => "committed", "next_offset" => 7)
+      expect(described_class.ingest_output(session, first)).to include("disposition" => "committed", "next_offset" => 7)
+      expect(described_class.ingest_output(session, chunk(8, "gap"))).to include("disposition" => "gap", "next_offset" => 7)
+      expect(described_class.ingest_output(session, chunk(3, "conflict"))).to include("disposition" => "conflict")
+      expect(execution.reload.stdout_data).to eq(bytes + "end")
+    end
+
+    it "enforces the chunk and stream caps, strict base64, and the authenticated journal" do
+      oversized = chunk(0, "x" * (8.kilobytes + 1))
+      bad = chunk(0, "x").merge("data" => "!!!")
+      past_cap = chunk(WorkspaceExecution::MAX_REMOTE_OUTPUT_BYTES, "x")
+      [ oversized, bad, past_cap, chunk(0, "x").merge("stream" => "stdin") ].each do |frame|
+        expect { described_class.ingest_output(session, frame) }.to raise_error(RemoteAgentV2::Invalid)
+      end
+      original = chunk(0, "x")
+      other = attach(agent, journal_id: SecureRandom.uuid)
+      expect { described_class.ingest_output(session, original) }.to raise_error(RemoteAgentV2::Unauthorized)
+      expect { described_class.ingest_output(other, original.merge("generation" => other.generation)) }.to raise_error(RemoteAgentV2::Invalid)
+      expect(execution.reload.stdout_data).to be_nil
+    end
+
+    it "keeps terminal evidence independent until verified retained bytes and a stream receipt commit" do
+      stream = "text\0".b
+      finish_with(stream.bytesize, truncated: true)
+      expect(described_class.projection(execution)).to include(state: "exited", exit_code: 7, output_delivery: "pending")
+      ending = output_frame("output_end", status: "complete", sha256: Digest::SHA256.hexdigest(stream))
+      expect(described_class.ingest_output(session, ending)).to include("disposition" => "conflict")
+      expect(described_class.ingest_output(session, chunk(0, stream + "!"))).to include("disposition" => "conflict")
+      described_class.ingest_output(session, chunk(0, stream))
+      expect(described_class.ingest_output(session, ending.merge("sha256" => "0" * 64))).to include("disposition" => "conflict")
+      ack = described_class.ingest_output(session, ending)
+      expect(ack).to include("disposition" => "committed", "part" => "output_end", "sha256" => ending.fetch("sha256"))
+      expect(described_class.ingest_output(session, ending)).to eq(ack)
+      described_class.ingest_output(session, output_frame("output_end", "stderr", status: "complete", sha256: Digest::SHA256.hexdigest("")))
+      expect(described_class.projection(execution)).to include(output_delivery: "complete", output: include("stdout" => include("truncated" => true)))
+      expect(execution.reload.stdout_data).to eq(stream)
+      expect(execution.remote_execution_reports.count).to eq(2)
+      expect(execution.workspace.workspace_events.count).to eq(3)
+    end
+
+    it "retains partial bytes without claiming complete capture on failure" do
+      described_class.ingest_output(session, chunk(0, "partial"))
+      finish_with(7, capture_failed: true)
+      premature = output_frame("output_end", status: "complete", sha256: Digest::SHA256.hexdigest("partial"))
+      expect(described_class.ingest_output(session, premature)).to include("disposition" => "conflict")
+      expect(described_class.ingest_output(session, output_frame("output_end", status: "unavailable"))).to include("disposition" => "committed")
+      expect(described_class.ingest_output(session, premature)).to include("disposition" => "settled")
+      expect(execution.reload.output_delivery("stdout")).to eq("unavailable")
+      expect(execution.stdout_data).to eq("partial")
+      expect(execution.state).to eq("exited")
+    end
+  end
 end

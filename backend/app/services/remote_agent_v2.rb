@@ -163,15 +163,30 @@ class RemoteAgentV2
     end
   end
 
+  def self.ingest_output(session, message)
+    with_session(session) do |agent|
+      check_generation!(session, message)
+      execution = assigned_execution!(agent, session, message, "start_command_id")
+      RemoteAgentV2Output.ingest(execution, message)
+    end
+  end
+
   def self.projection(execution)
     execution.with_lock do
       report = execution.remote_execution_reports.order(revision: :desc).first
       state, observation = observation_for(execution, report)
       output = report&.evidence&.fetch("output", nil)
-      pending = %w[queued running].include?(state) || output&.values&.none? { |stream| stream.fetch("capture_failed") }
+      deliveries = %i[stdout stderr].map { |stream| execution.output_delivery(stream) }
+      delivery = if deliveries.all?("complete")
+        "complete"
+      elsif deliveries.include?("pending") && %w[queued running exited].include?(state)
+        "pending"
+      else
+        "unavailable"
+      end
       { state:, observation:, started_at: execution.started_at, finished_at: execution.finished_at, exit_code: execution.exit_code,
         admission: admission_for(execution, state), revision: report&.revision, last_observed_at: report&.created_at,
-        output:, output_delivery: pending ? "pending" : "unavailable" }
+        output:, output_delivery: delivery }
     end
   end
 

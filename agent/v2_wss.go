@@ -25,6 +25,7 @@ const (
 
 type v2Frame struct {
 	v2Command
+	v2OutputACK
 	Type         string    `json:"type"`
 	Kind         string    `json:"kind"`
 	Generation   int64     `json:"generation"`
@@ -35,6 +36,7 @@ type v2Frame struct {
 	ReportID     string    `json:"report_id"`
 	Revision     int       `json:"revision"`
 	Disposition  string    `json:"disposition"`
+	OutputChunks bool      `json:"output_chunks"`
 }
 
 type v2ProtocolError struct{ reason string }
@@ -157,6 +159,21 @@ func connectV2(ctx context.Context, client *Client, journal *v2Journal, commands
 }
 
 func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal, commands chan<- v2Command, grants chan<- v2Offer, acks chan<- v2Report, ready v2Frame, dialAt time.Time, frames <-chan v2Frame) error {
+	var outputSends chan v2OutputPiece
+	var outputReplies chan v2Frame
+	var outputErrors chan error
+	if ready.OutputChunks {
+		ctx, cancel := context.WithCancel(socket)
+		outputSends = make(chan v2OutputPiece)
+		outputReplies = make(chan v2Frame, 1)
+		outputErrors = make(chan error, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			outputErrors <- journal.streamOutput(ctx, outputSends, outputReplies)
+		}()
+		defer func() { cancel(); <-done }()
+	}
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	var pending v2Report
@@ -206,11 +223,27 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 			return socket.Err()
 		case <-journal.ready:
 		case <-tick.C:
+		case err := <-outputErrors:
+			return err
+		case piece := <-outputSends:
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+			if err := conn.WriteJSON(piece.frame(ready.Generation)); err != nil {
+				return err
+			}
 		case frame := <-frames:
 			if frame.Generation != ready.Generation {
 				continue
 			}
 			switch frame.Type {
+			case "output_ack":
+				if outputReplies == nil {
+					continue
+				}
+				select {
+				case outputReplies <- frame:
+				default:
+					return errors.New("v2 output ACK queue full")
+				}
 			case "report_error":
 				return v2ProtocolError{"Rails rejected v2 evidence; journal retained"}
 			case "command":

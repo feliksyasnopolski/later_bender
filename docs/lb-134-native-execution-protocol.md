@@ -1,5 +1,7 @@
 # LB-134: Native execution reliability and transport
 
+Current execution stdout/stderr delivery is [bounded v2 WSS](lb-134-v2-execution-output.md). The HTTPS output proposal below is historical; HTTPS ingress and promotion for canonical Files remain LB-111.
+
 **Stage 1 checkpoint.** The status-read routing fix is implemented. The protocol below is a proposal for supervisor review. It applies to Remote Agent execution; hosted runner behavior and the provider-neutral Workspace surface are retained.
 
 ## Incident and source findings

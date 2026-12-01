@@ -1,6 +1,6 @@
 # LB-134 Stage 3: durable execution reports on the v2 pilot
 
-This checkpoint describes Stage 3. See [Stage 4](lb-134-v2-start-reconciliation.md) for the journal-capable start handshake that supersedes the one-shot admission path for upgraded agents.
+This checkpoint describes Stage 3. See [Stage 4](lb-134-v2-start-reconciliation.md) for the journal-capable start handshake and [execution output](lb-134-v2-execution-output.md) for bounded WSS delivery and public cursor compatibility.
 
 This slice implements the execution-reporting core of the [protocol proposal](lb-134-native-execution-protocol.md). It is an operator-only pilot. The normal Workspace JSON API, MCP schemas, v1 agent protocol, and v1 byte and status projections keep their existing contract. Pilot executions use the same Rails Workspace, placement, execution and transcript records, behind a version discriminator; the v1 surface does not advertise or resolve those pilot resources. There is no public v2 Workspace API in this stage.
 

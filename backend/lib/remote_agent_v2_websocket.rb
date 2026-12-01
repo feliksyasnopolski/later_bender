@@ -59,6 +59,7 @@ class RemoteAgentV2Websocket
       @driver.start
       ready = { "type" => "ready", "generation" => @generation, "server_time" => Time.current.iso8601(6) }
       ready["journal_id"] = @journal_id if @journal_id
+      ready["output_chunks"] = true
       send_frame(ready)
       worker = Thread.new { process_work }
       run_socket
@@ -142,6 +143,7 @@ class RemoteAgentV2Websocket
       case message["type"]
       when "report" then enqueue(:report, message)
       when "command_receipt" then enqueue(:claim, message)
+      when "output_chunk", "output_end" then enqueue(:output, message)
       else raise IOError
       end
     end
@@ -173,6 +175,9 @@ class RemoteAgentV2Websocket
           @responses.push(ack, true)
         when :claim
           ack = database { RemoteAgentV2.accept_claim(@session, message) }
+          @responses.push(ack, true)
+        when :output
+          ack = database { RemoteAgentV2.ingest_output(@session, message) }
           @responses.push(ack, true)
         end
       end

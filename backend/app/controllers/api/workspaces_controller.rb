@@ -130,7 +130,7 @@ module Api
     end
 
     def execution
-      execution = @workspace.workspace_executions.find_by!(ref: params[:execution_ref])
+      execution = @workspace.workspace_executions.readable.find_by!(ref: params[:execution_ref])
       refresh_execution!(execution)
       render json: execution_json(execution)
     end
@@ -157,7 +157,7 @@ module Api
     end
 
     def output
-      execution = @workspace.workspace_executions.find_by!(ref: params[:execution_ref])
+      execution = @workspace.workspace_executions.readable.find_by!(ref: params[:execution_ref])
       return render json: remote_output(execution, request_payload) if @workspace.remote_workspace_placement.present?
       render json: runner.request(:post, "/executions/#{execution.ref}/output", request_payload)
     rescue WorkspaceRunnerClient::Unavailable => e
@@ -237,7 +237,7 @@ module Api
     end
 
     def execution_by_ref
-      execution = find_execution_by_ref
+      execution = find_execution_by_ref(readable: true)
       @workspace = execution.workspace
       refresh_execution!(execution)
       render json: execution_json(execution)
@@ -251,7 +251,7 @@ module Api
     end
 
     def output_by_ref
-      execution = find_execution_by_ref
+      execution = find_execution_by_ref(readable: true)
       return render json: remote_output(execution, request_payload) if execution.workspace.remote_workspace_placement.present?
       render json: runner.request(:post, "/executions/#{execution.ref}/output", request_payload)
     rescue WorkspaceRunnerClient::Unavailable => e
@@ -329,8 +329,10 @@ module Api
       format = "text" if format == "auto" && utf8_text?(chunk)
       format = "base64" unless %w[text base64].include?(format)
       encoded = format == "text" ? chunk.force_encoding(Encoding::UTF_8).scrub : Base64.strict_encode64(chunk)
-      terminal = execution.state != "running"
-      { "execution" => execution.ref, "stream" => stream, "format" => format, "data" => encoded, "chunk_byte_size" => chunk.bytesize, "total_byte_size" => bytes.bytesize, "next_cursor" => terminal && offset + chunk.bytesize >= bytes.bytesize ? nil : (offset + chunk.bytesize).to_s, "stream_complete" => terminal && offset + chunk.bytesize >= bytes.bytesize, "state" => execution.state }
+      delivery = execution.output_delivery(stream)
+      next_offset = offset + chunk.bytesize
+      exhausted = next_offset >= bytes.bytesize
+      { "execution" => execution.ref, "stream" => stream, "format" => format, "data" => encoded, "chunk_byte_size" => chunk.bytesize, "total_byte_size" => bytes.bytesize, "next_cursor" => exhausted && delivery != "pending" ? nil : next_offset.to_s, "stream_complete" => exhausted && delivery == "complete", "state" => execution.public_state }
     rescue ArgumentError
       raise WorkspaceRunnerClient::Unavailable.new("Invalid output cursor", code: "invalid_cursor")
     end
@@ -351,7 +353,7 @@ module Api
         elsif size > offset && current - last_change >= OUTPUT_QUIET_PERIOD_SECONDS
           break
         end
-        break if execution.state != "running" || current >= deadline
+        break if execution.output_delivery(stream) != "pending" || current >= deadline
 
         sleep 0.05
       end
@@ -406,7 +408,11 @@ module Api
       raise WorkspaceRunnerClient::Unavailable.new("Workspace file import integrity acknowledgement was invalid", code: "workspace_unavailable")
     end
 
-    def find_execution_by_ref = current_user.workspaces.legacy.joins(:workspace_executions).merge(WorkspaceExecution.where(ref: params[:ref])).first!.workspace_executions.find_by!(ref: params[:ref])
+    def find_execution_by_ref(readable: false)
+      scope = WorkspaceExecution.joins(:workspace).where(workspaces: { user_id: current_user.id })
+      scope = readable ? scope.readable : scope.merge(Workspace.legacy)
+      scope.find_by!(ref: params[:ref])
+    end
     def find_file(ref)
       shorthand, number = ref.to_s.split("-F", 2)
       current_user.projects.where(shorthand: shorthand.to_s.upcase).joins(:stored_files).merge(StoredFile.where(number: number)).first!.stored_files.find_by!(number: number)
@@ -489,7 +495,11 @@ module Api
 
       @workspace.workspace_executions.where(state: "running").find_each { |execution| refresh_execution!(execution) }
     end
-    def set_workspace = @workspace = current_user.workspaces.legacy.find_by_public_ref(params[:ref] || params[:workspace_ref]) || raise(ActiveRecord::RecordNotFound)
+    def set_workspace
+      scope = current_user.workspaces
+      scope = scope.legacy unless %w[execution output].include?(action_name)
+      @workspace = scope.find_by_public_ref(params[:ref] || params[:workspace_ref]) || raise(ActiveRecord::RecordNotFound)
+    end
 
     def workspace_relative_path(path)
       path.to_s.delete_prefix("/workspace/")
@@ -625,7 +635,7 @@ module Api
       { ref: workspace.ref, label: workspace.label, state: workspace.state, environment: workspace.environment, architecture: workspace.architecture, os: workspace.os, shell: workspace.shell, workspace_root: workspace.workspace_root, limits: workspace.limits, capabilities: workspace.capabilities, credential_bindings: workspace.credential_bindings, created_at: workspace.created_at, last_activity_at: workspace.last_activity_at, expires_at: workspace.expires_at,
         target: placement&.remote_agent&.ref || "hosted", executor: placement&.executor, availability: placement ? (placement.remote_agent.online? ? "online" : "offline") : "available", failure: placement&.state == "failed" ? placement.failure_projection.except("operation_id") : nil }
     end
-    def execution_json(execution) = { ref: execution.ref, workspace: @workspace.ref, sequence: execution.sequence, state: execution.state, invocation: execution.invocation, cwd: execution.cwd, env: execution.env, secret_env_names: execution.secret_env_names, started_at: execution.started_at, finished_at: execution.finished_at, exit_code: execution.exit_code, terminating_signal: execution.terminating_signal, requested_timeout_seconds: timeout_seconds_value(execution.requested_timeout_seconds), failure: execution.failure_projection, stdout: stream_projection(execution, :stdout), stderr: stream_projection(execution, :stderr) }
+    def execution_json(execution) = { ref: execution.ref, workspace: @workspace.ref, sequence: execution.sequence, state: execution.public_state, invocation: execution.invocation, cwd: execution.cwd, env: execution.env, secret_env_names: execution.secret_env_names, started_at: execution.started_at, finished_at: execution.finished_at, exit_code: execution.exit_code, terminating_signal: execution.terminating_signal, requested_timeout_seconds: timeout_seconds_value(execution.requested_timeout_seconds), failure: execution.failure_projection, stdout: stream_projection(execution, :stdout), stderr: stream_projection(execution, :stderr) }
     def timeout_seconds_value(value) = value.nil? ? nil : value.to_f
     def stream_projection(execution, stream)
       if execution.workspace.remote_workspace_placement.present?

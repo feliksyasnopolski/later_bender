@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
@@ -227,9 +228,10 @@ func (pilot v2AdmissionFixture) submit(t *testing.T, script string) map[string]a
 	}
 	return fixtureEval(t, pilot.fixture, strings.Replace(`
 placement = RemoteAgentV2.provision!(RemoteAgent.find_by!(ref: "RA-1"))
-execution = RemoteAgentV2.submit!(placement, argv: ARGV_FIXTURE)
+argv = JSON.parse(Base64.strict_decode64("ARGV_FIXTURE").force_encoding("UTF-8"))
+execution = RemoteAgentV2.submit!(placement, argv:)
 puts JSON.generate(ref: execution.ref, placement: placement.reporting_key)
-`, "ARGV_FIXTURE", string(argv), 1))
+`, "ARGV_FIXTURE", base64.StdEncoding.EncodeToString(argv), 1))
 }
 
 func (pilot v2AdmissionFixture) result(t *testing.T) map[string]any {

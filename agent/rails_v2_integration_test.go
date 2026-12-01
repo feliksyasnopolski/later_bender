@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -77,7 +78,7 @@ puts JSON.generate(ref: execution.ref, workspace: placement.workspace.ref, place
 	if entry.Acked != 1 || len(entry.Reports) != 2 || entry.Reports[1].ReportID != lost.ReportID {
 		t.Fatal("terminal report was not durable and outstanding after process death")
 	}
-	assertV2Committed(t, fixture)
+	assertV2Committed(t, fixture, "pending")
 
 	startFixtureProcess(t, root, "agent-b", exec.Command(binary, "run", "-protocol", "v2", "-server", proxy.URL, "-state", state))
 	replay := receiveFixtureEvent(t, ctx, fault.reports)
@@ -91,7 +92,7 @@ puts JSON.generate(ref: execution.ref, workspace: placement.workspace.ref, place
 		t.Fatal("agent restart changed terminal report evidence")
 	}
 	fixtureWait(t, ctx, "durably retired terminal report", func() bool { return readV2FixtureEntry(t, entryPath).Acked == 2 })
-	assertV2Committed(t, fixture)
+	assertV2Committed(t, fixture, "pending", "complete")
 	if fault.commandCount.Load() != 1 {
 		t.Fatalf("v2 sent %d commands; want one start and no polls", fault.commandCount.Load())
 	}
@@ -122,7 +123,7 @@ func fixtureEval(t *testing.T, fixture railsWSSFixture, code string) map[string]
 	return result
 }
 
-func assertV2Committed(t *testing.T, fixture railsWSSFixture) {
+func assertV2Committed(t *testing.T, fixture railsWSSFixture, deliveries ...string) {
 	t.Helper()
 	data := fixtureEval(t, fixture, `
 execution = WorkspaceExecution.sole
@@ -130,7 +131,7 @@ events = execution.workspace.workspace_events.order(:sequence).map { |event| eve
 puts JSON.generate(projection: RemoteAgentV2.projection(execution), revisions: execution.remote_execution_reports.order(:revision).pluck(:revision), events:)
 `)
 	view := mapValue(data["projection"])
-	if view["state"] != "exited" || view["exit_code"] != float64(0) || view["started_at"] == nil || view["finished_at"] == nil || view["output_delivery"] != "pending" {
+	if view["state"] != "exited" || view["exit_code"] != float64(0) || view["started_at"] == nil || view["finished_at"] == nil || !slices.Contains(deliveries, stringValue(view["output_delivery"])) {
 		t.Fatalf("unexpected terminal projection: %v", view)
 	}
 	manifest := mapValue(mapValue(view["output"])["stdout"])

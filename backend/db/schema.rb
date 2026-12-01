@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_01_100000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_01_110000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -507,6 +507,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_100000) do
     t.uuid "v2_journal_id"
     t.uuid "v2_claim_receipt_id"
     t.boolean "v2_claim_conflict", default: false, null: false
+    t.jsonb "v2_output_receipts", default: {}, null: false
     t.index ["cancel_operation_id"], name: "index_workspace_executions_on_cancel_operation_id", unique: true
     t.index ["ref"], name: "index_workspace_executions_on_ref", unique: true
     t.index ["remote_operation_id"], name: "index_workspace_executions_on_remote_operation_id", unique: true
