@@ -49,7 +49,7 @@ type v2ProtocolError struct{ reason string }
 
 func (e v2ProtocolError) Error() string { return e.reason }
 
-func runAgent(ctx context.Context, client *Client, store Store, identity *Identity, failureWindow time.Duration) (result error) {
+func runAgent(ctx context.Context, client *Client, store Store, identity *Identity) (result error) {
 	if err := v2PlatformReady(); err != nil {
 		return err
 	}
@@ -103,39 +103,35 @@ func runAgent(ctx context.Context, client *Client, store Store, identity *Identi
 		}
 	}()
 
-	restartAt := time.Now().Add(failureWindow)
+	wasReady := false
+	canRestart := func() bool {
+		// With the socket closed, no new work can enter either supervisor.
+		return wasReady && ctx.Err() == nil && supervisor.updateWork() == "idle" && !operations.running()
+	}
 	for ctx.Err() == nil {
-		now := time.Now()
-		// Bound establishment even if a socket sends pings without becoming ready.
-		// A minute allows both 20s auth requests, the 5s upgrade, and time for ready.
-		attemptDeadline := now.Add(time.Minute)
-		if remaining := restartAt.Sub(now); remaining > 0 {
-			attemptDeadline = now.Add(min(remaining, time.Minute))
-		} else if supervisor.updateWork() == "idle" && !operations.running() {
-			// With the socket closed, no new work can enter either supervisor.
-			return errControlPlaneRestart
-		}
-		attempt, endAttempt := context.WithDeadline(ctx, attemptDeadline)
-		err := authenticate(attempt, client, identity)
-		if err == nil {
-			var ready bool
-			ready, err = connectV2(ctx, attempt, client, journal, commands, supervisor, acks, operations)
-			endAttempt()
+		if err := authenticate(ctx, client, identity); err == nil {
+			ready, err := connectV2(ctx, client, journal, commands, supervisor, acks, operations)
 			var invalid v2ProtocolError
 			if errors.Is(err, errUpdateActivated) || errors.As(err, &invalid) {
 				return err
 			}
-			if ready {
-				// Start a fresh window at the loss of this usable connection.
-				restartAt = time.Now().Add(failureWindow)
-			}
 			if ctx.Err() == nil {
 				log.Printf("remote_agent event=disconnected error_type=%T", err)
 			}
-		} else {
-			endAttempt()
+			if ready {
+				wasReady = true
+				continue // Give a lost usable connection one immediate reconnect attempt.
+			}
 		}
-		_ = waitBackoff(ctx, 2*time.Second)
+		if canRestart() {
+			return errControlPlaneRestart
+		}
+		if err := waitBackoff(ctx, 2*time.Second); err != nil {
+			return err
+		}
+		if canRestart() {
+			return errControlPlaneRestart
+		}
 	}
 	return ctx.Err()
 }
@@ -155,13 +151,13 @@ func v2Worker[T any](ctx context.Context, workers *sync.WaitGroup, input <-chan 
 	}
 }
 
-func connectV2(ctx, attempt context.Context, client *Client, journal *v2Journal, commands chan<- v2Command, supervisor *v2Supervisor, acks chan<- v2Report, operations *workspaceOperations) (bool, error) {
+func connectV2(ctx context.Context, client *Client, journal *v2Journal, commands chan<- v2Command, supervisor *v2Supervisor, acks chan<- v2Report, operations *workspaceOperations) (bool, error) {
 	dialAt := time.Now()
 	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second, Subprotocols: []string{v2Protocol}}
 	url := websocketURL(client.Base)
 	headers := http.Header{"Authorization": {"Bearer " + client.session()}, "X-Remote-Agent-Journal-Id": {journal.id}}
 	client.updates.advertise(headers)
-	conn, response, err := dialer.DialContext(attempt, url, headers)
+	conn, response, err := dialer.DialContext(ctx, url, headers)
 	if err != nil {
 		if response != nil && (response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusBadRequest) {
 			return false, v2ProtocolError{"Remote Agent session or subprotocol rejected"}
@@ -176,18 +172,23 @@ func connectV2(ctx, attempt context.Context, client *Client, journal *v2Journal,
 	defer endSocket()
 	conn.SetReadLimit(v2MaxFrame)
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-	pong := conn.PingHandler()
-	conn.SetPingHandler(func(data string) error {
-		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-		return pong(data)
-	})
 	frames := make(chan v2Frame, 8)
 	go func() {
 		defer endSocket()
-		for {
+		for first := true; ; first = false {
 			var frame v2Frame
 			if conn.ReadJSON(&frame) != nil {
 				return
+			}
+			if first {
+				// Pings only extend the read deadline after the first frame,
+				// so a peer that never sends ready cannot stall admission.
+				_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+				pong := conn.PingHandler()
+				conn.SetPingHandler(func(data string) error {
+					_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+					return pong(data)
+				})
 			}
 			select {
 			case frames <- frame:
@@ -200,8 +201,6 @@ func connectV2(ctx, attempt context.Context, client *Client, journal *v2Journal,
 	}()
 	var ready v2Frame
 	select {
-	case <-attempt.Done():
-		return false, attempt.Err()
 	case <-socket.Done():
 		return false, socket.Err()
 	case ready = <-frames:

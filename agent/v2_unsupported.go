@@ -5,9 +5,8 @@ package main
 import (
 	"context"
 	"errors"
-	"time"
 )
 
-func runAgent(context.Context, *Client, Store, *Identity, time.Duration) error {
+func runAgent(context.Context, *Client, Store, *Identity) error {
 	return errors.New("the Remote Agent runtime requires Linux or macOS")
 }

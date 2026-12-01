@@ -29,8 +29,6 @@ import (
 var Version = "dev"
 var Commit = "unknown"
 
-const controlPlaneFailureWindow = 3 * time.Minute
-
 var errControlPlaneRestart = errors.New("Remote Agent control plane unavailable; exiting for supervisor restart")
 
 type Identity struct {
@@ -371,7 +369,7 @@ func main() {
 	if strings.HasPrefix(websocketURL(c.Base), "wss://") {
 		c.updates = newAgentUpdater(shutdown, s)
 	}
-	err = runAgent(shutdown, c, s, id, controlPlaneFailureWindow)
+	err = runAgent(shutdown, c, s, id)
 	if errors.Is(err, errUpdateActivated) {
 		log.Print(err)
 		return

@@ -49,16 +49,11 @@ func TestRailsV2NetworkRestartWaitsForRunningExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	var offlineAttempts atomic.Int32
-	retriedAfterDeadline := make(chan struct{})
+	retriedWhileRunning := make(chan struct{})
 	transport := reconnectFixtureTransport(func(req *http.Request) (*http.Response, error) {
 		if offline.Load() {
-			switch offlineAttempts.Add(1) {
-			case 1:
-				// Simulate a wedged auth POST through the recovery deadline.
-				<-req.Context().Done()
-				return nil, req.Context().Err()
-			case 2:
-				close(retriedAfterDeadline)
+			if offlineAttempts.Add(1) == 2 {
+				close(retriedWhileRunning)
 			}
 			return nil, errors.New("fixture control plane offline")
 		}
@@ -69,13 +64,13 @@ func TestRailsV2NetworkRestartWaitsForRunningExecution(t *testing.T) {
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		done <- runAgent(ctx, client, store, identity, 3*time.Second)
+		done <- runAgent(ctx, client, store, identity)
 	}()
 	t.Cleanup(func() { cancel(); <-stopped })
 	first := receiveFixtureEvent(t, ctx, ready)
 	submission := pilot.submit(t, "while [ ! -f release ]; do sleep 0.05; done; exit 7")
 	select {
-	case <-retriedAfterDeadline:
+	case <-retriedWhileRunning:
 	case err := <-done:
 		t.Fatalf("agent exited while an execution was running: %v", err)
 	case <-ctx.Done():
