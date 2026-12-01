@@ -210,30 +210,28 @@ bundle exec rake remote_agents:release:status
 bundle exec rake remote_agents:release:withdraw
 ```
 
-Upgrade Rails before publishing an activation target. Hosts without an
-activation-capable agent need one manual upgrade to a trusted stable build with
-embedded update keys. Keep the existing enrollment, `-state`, server, and
-protocol arguments. Run one agent against that state under an OS supervisor
+Upgrade Rails before publishing an activation target. Agents on the retired
+runtime need a manual upgrade to a trusted build that speaks the current
+[Remote Agent protocol](docs/remote-agent-runtime.md). Preserve the enrollment,
+`-state`, and server arguments, and remove any `-protocol` argument. Recreate
+Workspaces from the retired runtime; Rails keeps their history and does not
+replay those executions or remove their host directories. An activation-capable
+build needs embedded update keys. Run one agent against that state under an OS supervisor
 that restarts after a clean exit and starts a fixed executable in a directory
 writable by the service account. This is `Restart=always` for systemd,
-`KeepAlive` for launchd, or the equivalent setting in a Windows service wrapper
-that runs the agent's console command. A manually launched agent exits after
+`KeepAlive` for launchd. A manually launched agent exits after
 activation and must be started again manually.
 
-Rails fences an eligible agent before delivering the target over authenticated
-WSS (v1 or v2). The agent stages and verifies it while existing LB work
-settles. After tracked commands and in-flight operations settle, it re-verifies
-the bytes it installs, replaces its executable, and exits. Saved
-legacy `starting` or `running` metadata can leave an update pending; terminal
-executions do not require checking arbitrary descendants. Rails clears the
+Rails fences an eligible agent before delivering the target over its authenticated
+WSS session. The agent stages and verifies it while existing LB work settles.
+After tracked commands and in-flight operations settle, it re-verifies
+the bytes it installs, replaces its executable, and exits. Rails clears the
 agent's fence when the restarted agent advertises the target version or newer
 over its authenticated socket. The `status` task shows fenced and installed
 agents for the current target.
 
-The prior executable is retained alongside the installation as `.previous`
-(or `.previous.exe` on Windows). Unix switches the executable path atomically.
-Windows renames the running image aside before placing the verified replacement;
-if interrupted between renames, the prior `.previous.exe` is still bootable.
+The prior executable is retained alongside the installation as `.previous`.
+The executable path switches atomically.
 If manual recovery is needed, withdraw the bad target first, stop the service,
 restore the prior executable to the configured path, then start the service with
 the same arguments and state. Withdrawal reopens remaining fences; only use it

@@ -1,12 +1,9 @@
 require "rails_helper"
 
-RSpec.describe RemoteAgentV2 do
+RSpec.describe RemoteAgentRuntime do
   let(:owner) { User.create!(username: "v2-owner", password: "password123") }
   let(:agent) { create_agent(owner) }
-  let(:placement) do
-    described_class.enable!(agent)
-    described_class.provision!(agent)
-  end
+  let(:placement) { create_remote_placement(agent, state: "ready", journal_id: journal) }
   let(:execution) { described_class.submit!(placement, argv: [ "/bin/true" ]) }
   let(:journal) { SecureRandom.uuid }
 
@@ -15,7 +12,7 @@ RSpec.describe RemoteAgentV2 do
       public_key: Base64.strict_encode64(Ed25519::SigningKey.generate.verify_key.to_bytes))
   end
 
-  def attach(agent, journal_id: nil)
+  def attach(agent, journal_id: journal)
     session, = RemoteAgentSession.issue!(remote_agent: agent)
     described_class.attach!(session, journal_id:)
     session
@@ -32,43 +29,33 @@ RSpec.describe RemoteAgentV2 do
       "start_command_id" => execution.remote_operation_id, "spec_hash" => execution.spec_hash, "started_at" => Time.current.iso8601(6) }
   end
 
-  it "requires pilot opt-in and permits a single socket per current generation" do
-    legacy, = RemoteAgentSession.issue!(remote_agent: agent)
-    expect { described_class.attach!(legacy) }.to raise_error(RemoteAgentV2::Unauthorized)
-    execution
-    session = attach(agent)
-    expect { described_class.attach!(session) }.to raise_error(RemoteAgentV2::Unauthorized)
+  it "requires a journal and permits a single socket per current generation" do
+    session, = RemoteAgentSession.issue!(remote_agent: agent)
+    expect { described_class.attach!(session, journal_id: nil) }.to raise_error(RemoteAgentRuntime::Unauthorized)
+    expect(agent.online?).to be(false)
+    described_class.attach!(session, journal_id: journal)
+    expect(agent.online?).to be(true)
+    expect { described_class.attach!(session, journal_id: journal) }.to raise_error(RemoteAgentRuntime::Unauthorized)
   end
 
-  it "provisions native macOS only after pilot opt-in and rejects Windows placements" do
-    agent.update!(platform: "darwin", architecture: "arm64")
-    expect { described_class.provision!(agent) }.to raise_error(RemoteAgentV2::Unauthorized)
-    described_class.enable!(agent)
-    mac_placement = described_class.provision!(agent)
-    expect(mac_placement.workspace).to have_attributes(environment: "darwin", architecture: "arm64", remote_protocol_version: 2)
-
-    agent.update!(platform: "windows")
-    expect { described_class.provision!(agent) }.to raise_error(RemoteAgentV2::Invalid)
-  end
-
-  it "records a Workspace-shaped invocation and rejects invalid or secret execution specs without queuing them" do
+  it "records a Workspace-shaped invocation without including credential values in its journal spec" do
     execution = described_class.submit!(placement, command: "cat", cwd: "/workspace/sub/../child", env: { "LABEL.extra" => "value" },
-      stdin: "hello\0world", pty: true, timeout_seconds: 0.75)
-    expect(execution).to have_attributes(invocation: { "kind" => "shell", "command" => "cat" }, cwd: "/workspace/sub/../child", env: { "LABEL.extra" => "value" }, secret_env_names: [])
+      stdin: "hello\0world", pty: true, timeout_seconds: 0.75, secret_env: { "TOKEN" => "never journal this" })
+    expect(execution).to have_attributes(invocation: { "kind" => "shell", "command" => "cat" }, cwd: "/workspace/sub/../child", env: { "LABEL.extra" => "value" }, secret_env_names: [ "TOKEN" ])
     expect(JSON.parse(execution.remote_spec.fetch("spec_json"))).to include("stdin" => "hello\0world", "pty" => true, "interactive" => false, "timeout_seconds" => 0.75)
 
     [ { command: "cat", argv: [ "cat" ] }, { argv: [ "" ] }, { argv: [ "a", 1 ] }, { argv: [ "cat" ], cwd: "/tmp" },
       { argv: [ "cat" ], cwd: "/workspace/../elsewhere" }, { argv: [ "cat" ], env: { "A=B" => "value" } },
       { argv: [ "cat" ], env: { "A" => "a\0b" } }, { argv: [ "cat" ], stdin: "\xff".b }, { argv: [ "cat" ], pty: "true" },
-      { argv: [ "cat" ], stdin: "<" * described_class::MAX_SPEC_BYTES }, { argv: [ "cat" ], secret_env: { "TOKEN" => "never journal this" } } ].each do |invalid|
-      expect { described_class.submit!(placement, **invalid) }.to raise_error(RemoteAgentV2::Invalid)
+      { argv: [ "cat" ], stdin: "<" * described_class::MAX_SPEC_BYTES }, { argv: [ "cat" ], secret_env: { "A=B" => "no" } } ].each do |invalid|
+      expect { described_class.submit!(placement, **invalid) }.to raise_error(RemoteAgentRuntime::Invalid)
     end
-    placement.workspace.update!(credential_bindings: [ { kind: "env", env_name: "TOKEN", ref: "credential" } ])
-    expect { described_class.submit!(placement, argv: [ "cat" ]) }.to raise_error(RemoteAgentV2::Invalid)
+    expect(execution.remote_spec.fetch("spec_json")).not_to include("never journal this")
+    expect(JSON.parse(execution.secret_env_snapshot)).to eq("TOKEN" => "never journal this")
     expect(placement.workspace.workspace_executions.count).to eq(1)
   end
 
-  context "with v2 stdin" do
+  context "with interactive stdin" do
     let(:execution) { described_class.submit!(placement, argv: [ "cat" ], interactive: true) }
     let(:session) { attach(agent, journal_id: journal) }
 
@@ -85,11 +72,11 @@ RSpec.describe RemoteAgentV2 do
     it "dispatches bounded binary input once and commits only a matching actual write count" do
       confirm_start(execution, session)
       max = described_class::MAX_INPUT_BYTES
-      expect { described_class.input!(execution, data: "x" * (max + 1)) }.to raise_error(RemoteAgentV2::Invalid)
+      expect { described_class.input!(execution, data: "x" * (max + 1)) }.to raise_error(RemoteAgentRuntime::Invalid)
       data = "\xff\0".b * (max / 2)
       op = described_class.input!(execution, data:)
       expect(op).to have_attributes(state: "pending", result: { "generation" => session.generation, "byte_size" => max })
-      expect { described_class.input!(execution, data: "later") }.to raise_error(RemoteAgentV2::Invalid)
+      expect { described_class.input!(execution, data: "later") }.to raise_error(RemoteAgentRuntime::Invalid)
 
       frames = described_class.input_commands(session)
       expect(frames.size).to eq(8)
@@ -102,9 +89,9 @@ RSpec.describe RemoteAgentV2 do
 
       ack = input_ack(frames.last, bytes_written: 4096, complete: false)
       %w[execution_id command_id placement_id spec_hash receipt_id input_id input_sequence].each do |key|
-        expect { described_class.ingest_input(session, ack.merge(key => "wrong")) }.to raise_error(RemoteAgentV2::Invalid)
+        expect { described_class.ingest_input(session, ack.merge(key => "wrong")) }.to raise_error(RemoteAgentRuntime::Invalid)
       end
-      expect { described_class.ingest_input(session, ack.merge("complete" => true)) }.to raise_error(RemoteAgentV2::Invalid)
+      expect { described_class.ingest_input(session, ack.merge("complete" => true)) }.to raise_error(RemoteAgentRuntime::Invalid)
       described_class.ingest_input(session, ack)
       expect(op.reload).to have_attributes(state: "failed", result: include("outcome" => "partial", "bytes_written" => 4096))
       described_class.ingest_input(session, ack.merge("bytes_written" => max, "complete" => true))
@@ -125,8 +112,8 @@ RSpec.describe RemoteAgentV2 do
       expect(pending.reload).to have_attributes(state: "failed", result: include("outcome" => "not_written", "bytes_written" => 0))
       expect(pending.spec).to eq("execution" => peer.ref)
       ack = input_ack(frame, bytes_written: 10, complete: true)
-      expect { described_class.ingest_input(session, ack) }.to raise_error(RemoteAgentV2::Unauthorized)
-      expect { described_class.ingest_input(replacement, ack.merge("generation" => replacement.generation)) }.to raise_error(RemoteAgentV2::Invalid)
+      expect { described_class.ingest_input(session, ack) }.to raise_error(RemoteAgentRuntime::Unauthorized)
+      expect { described_class.ingest_input(replacement, ack.merge("generation" => replacement.generation)) }.to raise_error(RemoteAgentRuntime::Invalid)
 
       new_input = described_class.input!(execution, data: "fresh")
       expect(described_class.input_commands(replacement).sole).to include("input_id" => new_input.operation_id)
@@ -135,26 +122,13 @@ RSpec.describe RemoteAgentV2 do
     it "rejects non-interactive executions and retires a cancelled, undispatched write without delivery" do
       non_interactive = described_class.submit!(placement, argv: [ "cat" ], stdin: "one shot")
       confirm_start(non_interactive, session)
-      expect { described_class.input!(non_interactive, data: "later") }.to raise_error(RemoteAgentV2::Invalid)
+      expect { described_class.input!(non_interactive, data: "later") }.to raise_error(RemoteAgentRuntime::Invalid)
       confirm_start(execution, session)
       operation = described_class.input!(execution, data: "later")
       described_class.cancel!(execution)
       expect(described_class.input_commands(session)).to be_empty
       expect(operation.reload).to have_attributes(state: "failed", result: include("outcome" => "not_written", "bytes_written" => 0))
     end
-  end
-
-  it "does not reoffer potentially delivered work and distinguishes unknown from never offered" do
-    offered = execution
-    never_offered = described_class.submit!(placement, argv: [ "/bin/true" ])
-    never_offered.update!(v2_admit_before: 1.second.ago)
-    session = attach(agent)
-    expect(described_class.commands(session)).to contain_exactly(include("execution_id" => offered.ref, "kind" => "start_execution"))
-    expect(described_class.commands(attach(agent))).to be_empty
-    expect(described_class.projection(offered)).to include(state: "queued", observation: "unconfirmed", started_at: nil)
-    offered.update!(v2_admit_before: 1.second.ago)
-    expect(described_class.projection(offered)).to include(state: "unknown", observation: "unknown")
-    expect(described_class.projection(never_offered)).to include(state: "not_started", observation: "confirmed")
   end
 
   it "fences ungranted offers, retains granted starts and confirms cleanup only from the bound journal" do
@@ -168,7 +142,7 @@ RSpec.describe RemoteAgentV2 do
     operation_id = destroy.operation_id
     expect(destroy).to have_attributes(state: "cleanup_pending")
     expect(described_class.destroy!(placement).operation_id).to eq(operation_id)
-    expect { described_class.submit!(placement, argv: [ "true" ]) }.to raise_error(RemoteAgentV2::Invalid)
+    expect { described_class.submit!(placement, argv: [ "true" ]) }.to raise_error(RemoteAgentRuntime::Invalid)
     expect(described_class.accept_claim(session, late)).to include("disposition" => "cancelled")
     expect(offered.reload).to have_attributes(state: "not_started", v2_claim_receipt_id: nil)
     expect(described_class.commands(session)).to contain_exactly(include("type" => "cancel_execution", "receipt_id" => grant["receipt_id"]))
@@ -187,7 +161,7 @@ RSpec.describe RemoteAgentV2 do
 
     stranger = attach(agent, journal_id: SecureRandom.uuid)
     expect(described_class.cleanup_command(stranger)).to be_nil
-    expect { described_class.ingest_cleanup(session, command.merge("type" => "cleanup_result", "outcome" => "confirmed"), command) }.to raise_error(RemoteAgentV2::Unauthorized)
+    expect { described_class.ingest_cleanup(session, command.merge("type" => "cleanup_result", "outcome" => "confirmed"), command) }.to raise_error(RemoteAgentRuntime::Unauthorized)
     replacement = attach(agent, journal_id: journal)
     cleanup = described_class.cleanup_command(replacement)
     expect(cleanup).to eq(command.merge("generation" => replacement.generation))
@@ -201,25 +175,10 @@ RSpec.describe RemoteAgentV2 do
     expect(placement.workspace.workspace_events.where(kind: %w[workspace_destroy_requested workspace_cleanup_confirmed]).count).to eq(2)
   end
 
-  it "settles a destroy without grants even while offline, but preserves an ambiguous pre-handshake offer" do
-    execution
-    legacy_offer = described_class.commands(attach(agent)).sole
-    expect(legacy_offer).to include("execution_id" => execution.ref)
-    clean = described_class.provision!(agent)
-    queued = described_class.submit!(clean, argv: [ "true" ])
-    expect(described_class.destroy!(clean).state).to eq("destroyed")
-    expect(queued.reload.state).to eq("not_started")
-
-    expect(described_class.destroy!(placement).state).to eq("cleanup_pending")
-    execution.reload.update!(v2_admit_before: 1.second.ago)
-    expect(described_class.projection(execution)).to include(state: "unknown")
-    expect(described_class.cleanup_command(attach(agent, journal_id: journal))).to be_nil
-  end
-
   it "rejects gaps, conflicting revisions and IDs, and terminal regression" do
     execution
     session = attach(agent)
-    described_class.commands(session)
+    described_class.accept_claim(session, claim(described_class.commands(session).sole))
     claim = started(execution, session)
     expect(described_class.ingest(session, claim.merge("revision" => 2))).to include("code" => "revision_gap", "expected_revision" => 1)
     expect(described_class.ingest(session, claim)).to include("type" => "report_ack", "revision" => 1, "report_id" => claim["report_id"])
@@ -230,23 +189,23 @@ RSpec.describe RemoteAgentV2 do
     unknown = claim.except("started_at").merge("event" => "unknown", "reason" => "agent_restarted", "revision" => 2, "report_id" => SecureRandom.uuid)
     expect(described_class.ingest(session, unknown)).to include("type" => "report_ack", "revision" => 2)
     expect(described_class.projection(execution)).to include(state: "unknown", observation: "unknown", admission: "started")
-    expect { described_class.ingest(session, claim.merge("revision" => 3, "report_id" => SecureRandom.uuid)) }.to raise_error(RemoteAgentV2::Invalid)
+    expect { described_class.ingest(session, claim.merge("revision" => 3, "report_id" => SecureRandom.uuid)) }.to raise_error(RemoteAgentRuntime::Invalid)
     expect(execution.remote_execution_reports.count).to eq(2)
-    expect(execution.workspace.workspace_events.order(:sequence).map { |event| event.payload.fetch("state") }).to eq(%w[queued running unknown])
+    expect(execution.workspace.workspace_events.order(:sequence).map { |event| event.payload.fetch("state") }).to eq(%w[queued running lost])
   end
 
   it "fences retired sessions and separates generation from exact receipt identity" do
     execution
     original = attach(agent)
-    described_class.commands(original)
+    described_class.accept_claim(original, claim(described_class.commands(original).sole))
     report = started(execution, original)
     ack = described_class.ingest(original, report)
     expect(described_class.projection(execution)).to include(state: "running", observation: "current")
 
     current = attach(agent)
     expect(described_class.projection(execution)).to include(state: "running", observation: "stale")
-    expect { described_class.ingest(original, report) }.to raise_error(RemoteAgentV2::Unauthorized)
-    expect { described_class.ingest(current, report) }.to raise_error(RemoteAgentV2::Unauthorized)
+    expect { described_class.ingest(original, report) }.to raise_error(RemoteAgentRuntime::Unauthorized)
+    expect { described_class.ingest(current, report) }.to raise_error(RemoteAgentRuntime::Unauthorized)
     expect(described_class.ingest(current, report.merge("generation" => current.generation))).to eq(ack.merge("generation" => current.generation))
     expect(execution.remote_execution_reports.sole.received_generation).to eq(original.generation)
   end
@@ -254,16 +213,15 @@ RSpec.describe RemoteAgentV2 do
   it "cannot ingest with mismatched assignment, placement, command or spec" do
     execution
     session = attach(agent)
-    described_class.commands(session)
+    described_class.accept_claim(session, claim(described_class.commands(session).sole))
     report = started(execution, session)
     other_owner = User.create!(username: "other-v2-owner", password: "password123")
     other = create_agent(other_owner)
-    described_class.enable!(other)
     other_session = attach(other)
 
-    expect { described_class.ingest(other_session, report.merge("generation" => other_session.generation)) }.to raise_error(RemoteAgentV2::Invalid)
+    expect { described_class.ingest(other_session, report.merge("generation" => other_session.generation)) }.to raise_error(RemoteAgentRuntime::Invalid)
     %w[placement_id start_command_id spec_hash].each do |field|
-      expect { described_class.ingest(session, report.merge(field => "invalid")) }.to raise_error(RemoteAgentV2::Invalid)
+      expect { described_class.ingest(session, report.merge(field => "invalid")) }.to raise_error(RemoteAgentRuntime::Invalid)
     end
     expect(execution.remote_execution_reports).to be_empty
     expect(execution.reload.state).to eq("queued")
@@ -272,7 +230,7 @@ RSpec.describe RemoteAgentV2 do
   it "rolls back both projection and receipt if the matching transcript event fails" do
     execution
     session = attach(agent)
-    described_class.commands(session)
+    described_class.accept_claim(session, claim(described_class.commands(session).sole))
     allow_any_instance_of(Workspace).to receive(:append_event!).and_raise(ActiveRecord::RecordInvalid)
 
     expect { described_class.ingest(session, started(execution, session)) }.to raise_error(ActiveRecord::RecordInvalid)
@@ -285,13 +243,13 @@ RSpec.describe RemoteAgentV2 do
     original = attach(agent, journal_id: journal)
     offer = described_class.commands(original).sole
     expect(described_class.commands(original, sent: [ execution.ref ])).to be_empty
-    expect { described_class.ingest(original, started(execution, original)) }.to raise_error(RemoteAgentV2::Invalid)
+    expect { described_class.ingest(original, started(execution, original)) }.to raise_error(RemoteAgentRuntime::Invalid)
 
     current = attach(agent, journal_id: journal)
     retry_offer = described_class.commands(current).sole
     expect(retry_offer.except("offered_at", "generation")).to eq(offer.except("offered_at", "generation"))
     receipt = claim(retry_offer)
-    expect { described_class.accept_claim(original, receipt) }.to raise_error(RemoteAgentV2::Unauthorized)
+    expect { described_class.accept_claim(original, receipt) }.to raise_error(RemoteAgentRuntime::Unauthorized)
     ack = described_class.accept_claim(current, receipt)
     expect(ack).to include("disposition" => "authorized", "admit_before" => offer["admit_before"], "receipt_id" => receipt["receipt_id"])
     expect(described_class.projection(execution)).to include(state: "queued", admission: "claimed", started_at: nil)
@@ -300,7 +258,7 @@ RSpec.describe RemoteAgentV2 do
     expect(described_class.accept_claim(resumed, receipt.merge("generation" => resumed.generation))).to include(ack.except("generation", "authorized_at"))
     expect(execution.reload.v2_claim_receipt_id).to eq(receipt["receipt_id"])
     agent.revoke!
-    expect { described_class.accept_claim(resumed, receipt.merge("generation" => resumed.generation)) }.to raise_error(RemoteAgentV2::Unauthorized)
+    expect { described_class.accept_claim(resumed, receipt.merge("generation" => resumed.generation)) }.to raise_error(RemoteAgentRuntime::Unauthorized)
   end
 
   it "does not regrant to a replacement journal or a different receipt from the original journal" do
@@ -311,7 +269,7 @@ RSpec.describe RemoteAgentV2 do
 
     replacement = attach(agent, journal_id: SecureRandom.uuid)
     expect(described_class.commands(replacement)).to be_empty
-    expect { described_class.accept_claim(replacement, receipt.merge("generation" => replacement.generation)) }.to raise_error(RemoteAgentV2::Invalid)
+    expect { described_class.accept_claim(replacement, receipt.merge("generation" => replacement.generation)) }.to raise_error(RemoteAgentRuntime::Invalid)
     expect(described_class.projection(execution)).to include(state: "unknown", admission: "unknown")
 
     current = attach(agent, journal_id: journal)
@@ -341,15 +299,6 @@ RSpec.describe RemoteAgentV2 do
     expect(described_class.projection(granted)).to include(state: "not_started", admission: "not_started")
   end
 
-  it "does not reoffer a Stage 3 command after a journal-capable agent connects" do
-    execution
-    legacy = attach(agent)
-    described_class.commands(legacy)
-    current = attach(agent, journal_id: journal)
-    expect(described_class.commands(current)).to be_empty
-    expect(described_class.ingest(current, started(execution, current))).to include("type" => "report_ack")
-  end
-
   it "fences admission when cancellation commits before a grant, even with an offer in flight" do
     execution
     session = attach(agent, journal_id: journal)
@@ -360,13 +309,13 @@ RSpec.describe RemoteAgentV2 do
     expect(execution.reload).to have_attributes(state: "not_started", started_at: nil, v2_claim_receipt_id: nil)
     expect(described_class.commands(session)).to be_empty
     report = started(execution, session)
-    expect { described_class.ingest(session, report) }.to raise_error(RemoteAgentV2::Invalid)
+    expect { described_class.ingest(session, report) }.to raise_error(RemoteAgentRuntime::Invalid)
 
     no_start = report.except("started_at").merge("event" => "not_started", "reason" => "cancelled")
     ack = described_class.ingest(session, no_start)
     expect(ack).to include("type" => "report_ack", "revision" => 1)
     expect(described_class.ingest(session, no_start)).to eq(ack)
-    expect(execution.workspace.workspace_events.order(:sequence).map { |event| event.payload.fetch("state") }).to eq(%w[queued not_started])
+    expect(execution.workspace.workspace_events.order(:sequence).map { |event| event.payload.fetch("state") }).to eq(%w[queued cancelled])
   end
 
   it "only sends a granted cancellation to the original journal without settling process state" do
@@ -432,12 +381,12 @@ RSpec.describe RemoteAgentV2 do
       bad = chunk(0, "x").merge("data" => "!!!")
       past_cap = chunk(WorkspaceExecution::MAX_REMOTE_OUTPUT_BYTES, "x")
       [ oversized, bad, past_cap, chunk(0, "x").merge("stream" => "stdin") ].each do |frame|
-        expect { described_class.ingest_output(session, frame) }.to raise_error(RemoteAgentV2::Invalid)
+        expect { described_class.ingest_output(session, frame) }.to raise_error(RemoteAgentRuntime::Invalid)
       end
       original = chunk(0, "x")
       other = attach(agent, journal_id: SecureRandom.uuid)
-      expect { described_class.ingest_output(session, original) }.to raise_error(RemoteAgentV2::Unauthorized)
-      expect { described_class.ingest_output(other, original.merge("generation" => other.generation)) }.to raise_error(RemoteAgentV2::Invalid)
+      expect { described_class.ingest_output(session, original) }.to raise_error(RemoteAgentRuntime::Unauthorized)
+      expect { described_class.ingest_output(other, original.merge("generation" => other.generation)) }.to raise_error(RemoteAgentRuntime::Invalid)
       expect(execution.reload.stdout_data).to be_nil
     end
 

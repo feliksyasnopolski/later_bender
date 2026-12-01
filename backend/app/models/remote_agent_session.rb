@@ -5,6 +5,8 @@ class RemoteAgentSession < ApplicationRecord
     raw = SecureRandom.hex(32)
     session = nil
     remote_agent.with_lock do
+      raise ActiveRecord::RecordNotFound unless remote_agent.enabled? && remote_agent.revoked_at.nil?
+
       generation = remote_agent.session_generation.to_i + 1
       remote_agent.update!(session_generation: generation)
       remote_agent.remote_agent_sessions.where(disconnected_at: nil).update_all(disconnected_at: Time.current, updated_at: Time.current)
@@ -18,12 +20,5 @@ class RemoteAgentSession < ApplicationRecord
 
     joins(:remote_agent).where(token_digest: Digest::SHA256.hexdigest(raw), disconnected_at: nil)
       .where("remote_agent_sessions.generation = remote_agents.session_generation").first
-  end
-
-  def heartbeat!(platform:, architecture:, supported_executors:, capabilities:)
-    transaction do
-      remote_agent.update!(platform:, architecture:, supported_executors:, capabilities:, last_seen_at: Time.current)
-      update!(last_heartbeat_at: Time.current)
-    end
   end
 end

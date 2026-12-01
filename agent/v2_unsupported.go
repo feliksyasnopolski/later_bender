@@ -7,6 +7,6 @@ import (
 	"errors"
 )
 
-func runV2(context.Context, *Client, Store, *Identity) error {
-	return errors.New("the v2 execution reporting pilot requires Linux or macOS")
+func runAgent(context.Context, *Client, Store, *Identity) error {
+	return errors.New("the Remote Agent runtime requires Linux or macOS")
 }

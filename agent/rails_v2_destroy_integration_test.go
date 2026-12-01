@@ -82,11 +82,11 @@ func TestRailsV2DestroyFencesAndReplaysCleanup(t *testing.T) {
 	first := receiveFixtureEvent(t, ctx, ready)
 	refs := fixtureEval(t, pilot.fixture, `
 agent = RemoteAgent.find_by!(ref: "RA-1")
-p = RemoteAgentV2.provision!(agent)
-peer = RemoteAgentV2.provision!(agent)
-pipe = RemoteAgentV2.submit!(p, command: "trap '' TERM; echo pipe; touch keep; exec sleep 45", stdin: "prefill", interactive: true, timeout_seconds: 45)
-tty = RemoteAgentV2.submit!(p, command: "stty -icanon -echo; trap '' TERM; echo tty; exec sleep 45", pty: true, timeout_seconds: 45)
-other = RemoteAgentV2.submit!(peer, command: "while [ ! -f release ]; do sleep 0.05; done; printf peer-finished", timeout_seconds: 45)
+p = prepare_fixture_workspace(agent)
+peer = prepare_fixture_workspace(agent)
+pipe = RemoteAgentRuntime.submit!(p, command: "trap '' TERM; echo pipe; touch keep; exec sleep 45", stdin: "prefill", interactive: true, timeout_seconds: 45)
+tty = RemoteAgentRuntime.submit!(p, command: "stty -icanon -echo; trap '' TERM; echo tty; exec sleep 45", pty: true, timeout_seconds: 45)
+other = RemoteAgentRuntime.submit!(peer, command: "while [ ! -f release ]; do sleep 0.05; done; printf peer-finished", timeout_seconds: 45)
 puts JSON.generate(workspace: p.workspace.ref, key: p.reporting_key, peer: peer.reporting_key, pipe: pipe.ref, tty: tty.ref, other: other.ref)
 `)
 	for i := 0; i < 3; i++ {
@@ -94,7 +94,7 @@ puts JSON.generate(workspace: p.workspace.ref, key: p.reporting_key, peer: peer.
 	}
 	delayedStart := fixtureEval(t, pilot.fixture, `
 p = Workspace.find_by!(ref: "WS-1").remote_workspace_placement
-puts JSON.generate(ref: RemoteAgentV2.submit!(p, command: "touch must-not-spawn").ref)
+puts JSON.generate(ref: RemoteAgentRuntime.submit!(p, command: "touch must-not-spawn").ref)
 `)
 	grant := receiveFixtureEvent(t, ctx, heldGrant)
 	if grant.ExecutionID != delayedStart["ref"] {
@@ -113,7 +113,7 @@ puts JSON.generate(ref: RemoteAgentV2.submit!(p, command: "touch must-not-spawn"
 	}
 	fixtureEval(t, pilot.fixture, `
 p = Workspace.find_by!(ref: "WS-1")
-p.workspace_executions.where(sequence: [1, 2]).order(:id).each { |e| RemoteAgentV2.input!(e, data: "x" * 65_536) }
+p.workspace_executions.where(sequence: [1, 2]).order(:id).each { |e| RemoteAgentRuntime.input!(e, data: "x" * 65_536) }
 puts "{}"
 `)
 	for i := 0; i < 2; i++ {
@@ -148,9 +148,9 @@ puts "{}"
 	state := fixtureEval(t, pilot.fixture, `
 p = Workspace.find_by!(ref: "WS-1").remote_workspace_placement
 begin
-  RemoteAgentV2.submit!(p, command: "touch after-fence")
+  RemoteAgentRuntime.submit!(p, command: "touch after-fence")
   raise "submit passed the destroy gate"
-rescue RemoteAgentV2::Invalid
+rescue RemoteAgentRuntime::Invalid
 end
 puts JSON.generate(id: p.operation_id)
 `)
@@ -225,8 +225,8 @@ func TestRailsV2DestroyAfterAbruptOwnerLossStaysPending(t *testing.T) {
 	agent, _, exited := pilot.startAgent(t, "before-owner-crash")
 	first := receiveFixtureEvent(t, ctx, ready)
 	refs := fixtureEval(t, pilot.fixture, `
-p = RemoteAgentV2.provision!(RemoteAgent.find_by!(ref: "RA-1"))
-e = RemoteAgentV2.submit!(p, command: "touch evidence; exec sleep 8", timeout_seconds: 20)
+p = prepare_fixture_workspace(RemoteAgent.find_by!(ref: "RA-1"))
+e = RemoteAgentRuntime.submit!(p, command: "touch evidence; exec sleep 8", timeout_seconds: 20)
 puts JSON.generate(workspace: p.workspace.ref, key: p.reporting_key, execution: e.ref)
 `)
 	receiveFixtureEvent(t, ctx, startACK)

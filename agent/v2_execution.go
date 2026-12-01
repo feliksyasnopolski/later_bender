@@ -118,7 +118,6 @@ func (c *v2Capture) finish() v2Stream {
 }
 
 type v2ExecutionSpec struct {
-	Argv           []string          `json:"argv"`
 	Invocation     *v2Invocation     `json:"invocation"`
 	Cwd            string            `json:"cwd"`
 	Env            map[string]string `json:"env"`
@@ -126,6 +125,9 @@ type v2ExecutionSpec struct {
 	Interactive    bool              `json:"interactive"`
 	PTY            bool              `json:"pty"`
 	TimeoutSeconds *float64          `json:"timeout_seconds"`
+	WorkspaceRef   string            `json:"workspace_ref"`
+	Credentials    bool              `json:"credentials"`
+	SecretEnvNames []string          `json:"secret_env_names"`
 }
 
 func (spec v2ExecutionSpec) timeout() time.Duration {
@@ -147,8 +149,8 @@ func (command v2Command) spec() (v2ExecutionSpec, error) {
 	if hex.EncodeToString(sum[:]) != command.SpecHash || decoder.Decode(&spec) != nil || decoder.Decode(new(any)) != io.EOF || !spec.validInvocation() {
 		return spec, errors.New("invalid v2 command spec")
 	}
-	if _, err := v2RelativeCwd(spec.Cwd); err != nil {
-		return spec, err
+	if strings.ContainsRune(spec.Cwd, 0) || ((spec.Credentials || len(spec.SecretEnvNames) > 0) && !validWorkspaceRef(spec.WorkspaceRef)) {
+		return spec, errors.New("invalid Workspace execution metadata")
 	}
 	for key, value := range spec.Env {
 		if key == "" || strings.ContainsAny(key, "=\x00") || strings.ContainsRune(value, 0) {
@@ -180,17 +182,24 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan s
 	if err != nil {
 		return err
 	}
-	relative, _ := v2RelativeCwd(spec.Cwd) // Validated with the immutable spec.
-	cwd, err := openV2Cwd(j.root, command.PlacementID, relative)
+	prepared, err := j.preparedWorkspace(command.PlacementID)
+	if err != nil {
+		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "invalid_cwd"})
+	}
+	workspace, cwd, err := j.executionCwd(command.PlacementID, prepared.ResourcePath, spec.Cwd)
 	if err != nil {
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "invalid_cwd"})
 	}
 	defer cwd.Close()
-	workspace, err := filepath.Abs(filepath.Join(j.root, "workspaces", command.PlacementID))
-	if err != nil {
-		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "invalid_cwd"})
+	if spec.Credentials || len(spec.SecretEnvNames) > 0 {
+		if err := spec.loadCredentials(offer.socket, j.client, ref); err != nil {
+			if offer.socket.Err() != nil || ctx.Err() != nil {
+				return nil
+			}
+			return j.append(ref, v2Report{Event: "failed_to_start", Reason: "credentials_unavailable"})
+		}
 	}
-	cmd := spec.command(workspace, cwd)
+	cmd := spec.command(workspace, cwd, prepared.ResourcePath != "")
 	stdout, err := openV2Capture(filepath.Join(j.root, ref+".stdout"))
 	if err != nil {
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "capture_open_failed"})
@@ -271,4 +280,70 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan s
 		report.Output = output
 	}
 	return j.append(ref, report)
+}
+
+func (j *v2Journal) executionCwd(placement, resourcePath, cwd string) (string, *os.File, error) {
+	if resourcePath == "" {
+		relative, err := v2RelativeCwd(cwd)
+		if err != nil {
+			return "", nil, err
+		}
+		workspace, err := filepath.Abs(filepath.Join(j.root, "workspaces", placement))
+		if err != nil {
+			return "", nil, err
+		}
+		pinned, err := openV2Cwd(j.root, placement, relative)
+		return workspace, pinned, err
+	}
+	var path string
+	if filepath.IsAbs(cwd) && cwd != "/workspace" && !strings.HasPrefix(cwd, "/workspace/") {
+		path = cwd
+	} else {
+		relative, err := v2RelativeCwd(cwd)
+		if err != nil {
+			return "", nil, err
+		}
+		path = filepath.Join(resourcePath, relative)
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", nil, err
+	}
+	pinned, err := openPinnedCwd("/", strings.TrimPrefix(resolved, "/"), 0)
+	return resourcePath, pinned, err
+}
+
+func (spec *v2ExecutionSpec) loadCredentials(ctx context.Context, client *Client, execution string) error {
+	env := make(map[string]string)
+	if spec.Credentials {
+		credentials, err := client.workspaceCredentials(ctx, spec.WorkspaceRef, "")
+		if err != nil {
+			return err
+		}
+		bindings, _ := credentials["__bindings"].([]any)
+		for _, raw := range bindings {
+			binding, _ := raw.(map[string]any)
+			if binding["kind"] == "env" {
+				env[stringValue(binding["env_name"])] = stringValue(credentials[stringValue(binding["ref"])])
+			}
+		}
+	}
+	for key, value := range spec.Env {
+		env[key] = value
+	}
+	if len(spec.SecretEnvNames) > 0 {
+		secrets, err := client.workspaceCredentials(ctx, spec.WorkspaceRef, execution)
+		if err != nil {
+			return err
+		}
+		for _, name := range spec.SecretEnvNames {
+			secret, ok := secrets[name].(string)
+			if !ok {
+				return errors.New("execution secret environment is incomplete")
+			}
+			env[name] = secret
+		}
+	}
+	spec.Env = env
+	return nil
 }

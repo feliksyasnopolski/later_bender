@@ -165,26 +165,6 @@ func TestFleetUpdateReportsFailureForTamperedManifest(t *testing.T) {
 	}
 }
 
-func TestLegacyUpdateDoesNotAssumeSavedStartIsIdle(t *testing.T) {
-	store := Store{Dir: t.TempDir()}
-	dir := store.executionDir("previous-execution")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := atomicJSON(filepath.Join(dir, "metadata.json"), LocalExecution{State: "starting"}, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if !uncertainLegacyWork(store) {
-		t.Fatal("an unresolved spawn intent was treated as settled after restart")
-	}
-	if err := atomicJSON(filepath.Join(dir, "metadata.json"), LocalExecution{State: "lost"}, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if uncertainLegacyWork(store) {
-		t.Fatal("a terminal tracked execution blocked activation")
-	}
-}
-
 func TestActivationReverifiesStagedBytesBeforeReplacing(t *testing.T) {
 	state := t.TempDir()
 	asset := []byte("candidate executable")

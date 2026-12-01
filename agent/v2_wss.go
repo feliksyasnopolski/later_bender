@@ -7,7 +7,6 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -15,8 +14,7 @@ import (
 )
 
 const (
-	v2Path        = "/api/remote-agent/v2/stream"
-	v2Protocol    = "later-bender-agent-v2"
+	v2Protocol    = "later-bender-agent-runtime"
 	v2MaxFrame    = 16 * 1024
 	v2AckDeadline = 8 * time.Second
 	v2MaxLease    = 20 * time.Second
@@ -27,6 +25,7 @@ type v2Frame struct {
 	v2Command
 	v2OutputACK
 	updateTarget
+	*Operation
 	DestroyID     string    `json:"destroy_command_id"`
 	Type          string    `json:"type"`
 	Kind          string    `json:"kind"`
@@ -39,7 +38,6 @@ type v2Frame struct {
 	ReportID      string    `json:"report_id"`
 	Revision      int       `json:"revision"`
 	Disposition   string    `json:"disposition"`
-	OutputChunks  bool      `json:"output_chunks"`
 	InputID       string    `json:"input_id"`
 	InputSequence int64     `json:"input_sequence"`
 	InputOffset   int       `json:"input_offset"`
@@ -51,7 +49,7 @@ type v2ProtocolError struct{ reason string }
 
 func (e v2ProtocolError) Error() string { return e.reason }
 
-func runV2(ctx context.Context, client *Client, store Store, identity *Identity) (result error) {
+func runAgent(ctx context.Context, client *Client, store Store, identity *Identity) (result error) {
 	if err := v2PlatformReady(); err != nil {
 		return err
 	}
@@ -61,6 +59,8 @@ func runV2(ctx context.Context, client *Client, store Store, identity *Identity)
 	}
 	defer journal.lock.Close()
 	ctx, cancel := context.WithCancel(ctx)
+	journal.client = client
+	operations := &workspaceOperations{ctx: ctx, client: client, journal: journal, jobs: make(map[string]*workspaceJob)}
 	commands := make(chan v2Command, 8)
 	acks := make(chan v2Report, 1)
 	failure := make(chan error, 1)
@@ -79,7 +79,13 @@ func runV2(ctx context.Context, client *Client, store Store, identity *Identity)
 	go v2Worker(ctx, &workers, supervisor.cleanups, func(request v2CleanupRequest) error {
 		defer supervisor.cleanupWork.Add(-1)
 		if request.socket.Err() == nil {
-			request.reply(supervisor.cleanup(request.socket, request.command))
+			drain, cancel := context.WithTimeout(request.socket, 2*time.Second)
+			defer cancel()
+			if operations.cancelPlacement(drain, request.command.Placement) {
+				request.reply(supervisor.cleanup(request.socket, request.command))
+			} else {
+				request.reply("pending")
+			}
 		}
 		return nil
 	}, fail)
@@ -87,6 +93,7 @@ func runV2(ctx context.Context, client *Client, store Store, identity *Identity)
 		cancel()
 		workers.Wait()
 		supervisor.workers.Wait()
+		operations.workers.Wait()
 		select {
 		case err := <-failure:
 			if result == nil || errors.Is(result, context.Canceled) {
@@ -97,14 +104,14 @@ func runV2(ctx context.Context, client *Client, store Store, identity *Identity)
 	}()
 
 	for ctx.Err() == nil {
-		if _, err := authenticate(ctx, client, identity); err == nil {
-			err = connectV2(ctx, client, journal, commands, supervisor, acks)
+		if err := authenticate(ctx, client, identity); err == nil {
+			err = connectV2(ctx, client, journal, commands, supervisor, acks, operations)
 			var invalid v2ProtocolError
 			if errors.Is(err, errUpdateActivated) || errors.As(err, &invalid) {
 				return err
 			}
 			if ctx.Err() == nil {
-				log.Printf("remote_agent_v2 event=disconnected error_type=%T", err)
+				log.Printf("remote_agent event=disconnected error_type=%T", err)
 			}
 		}
 		_ = waitBackoff(ctx, 2*time.Second)
@@ -127,16 +134,16 @@ func v2Worker[T any](ctx context.Context, workers *sync.WaitGroup, input <-chan 
 	}
 }
 
-func connectV2(ctx context.Context, client *Client, journal *v2Journal, commands chan<- v2Command, supervisor *v2Supervisor, acks chan<- v2Report) error {
+func connectV2(ctx context.Context, client *Client, journal *v2Journal, commands chan<- v2Command, supervisor *v2Supervisor, acks chan<- v2Report, operations *workspaceOperations) error {
 	dialAt := time.Now()
 	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second, Subprotocols: []string{v2Protocol}}
-	url := strings.TrimSuffix(websocketURL(client.Base), "/api/remote-agent/stream") + v2Path
-	headers := http.Header{"Authorization": {"Bearer " + client.Session}, "X-Remote-Agent-Journal-Id": {journal.id}}
+	url := websocketURL(client.Base)
+	headers := http.Header{"Authorization": {"Bearer " + client.session()}, "X-Remote-Agent-Journal-Id": {journal.id}}
 	client.updates.advertise(headers)
 	conn, response, err := dialer.DialContext(ctx, url, headers)
 	if err != nil {
-		if response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusBadRequest) {
-			return v2ProtocolError{"v2 pilot or subprotocol unavailable"}
+		if response != nil && (response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusBadRequest) {
+			return v2ProtocolError{"Remote Agent session or subprotocol rejected"}
 		}
 		return err
 	}
@@ -182,25 +189,21 @@ func connectV2(ctx context.Context, client *Client, journal *v2Journal, commands
 			return v2ProtocolError{"v2 journal admission was not negotiated"}
 		}
 	}
-	return exchangeV2(socket, conn, journal, commands, supervisor, acks, ready, dialAt, frames, client.updates)
+	return exchangeV2(socket, conn, journal, commands, supervisor, acks, ready, dialAt, frames, client.updates, operations)
 }
 
-func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal, commands chan<- v2Command, supervisor *v2Supervisor, acks chan<- v2Report, ready v2Frame, dialAt time.Time, frames <-chan v2Frame, updates *agentUpdater) error {
-	var outputSends chan v2OutputPiece
-	var outputReplies chan v2Frame
-	var outputErrors chan error
-	if ready.OutputChunks {
-		ctx, cancel := context.WithCancel(socket)
-		outputSends = make(chan v2OutputPiece)
-		outputReplies = make(chan v2Frame, 1)
-		outputErrors = make(chan error, 1)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			outputErrors <- journal.streamOutput(ctx, outputSends, outputReplies)
-		}()
-		defer func() { cancel(); <-done }()
-	}
+func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal, commands chan<- v2Command, supervisor *v2Supervisor, acks chan<- v2Report, ready v2Frame, dialAt time.Time, frames <-chan v2Frame, updates *agentUpdater, operations *workspaceOperations) error {
+	ctx, cancel := context.WithCancel(socket)
+	outputSends := make(chan v2OutputPiece)
+	outputReplies := make(chan v2Frame, 1)
+	outputErrors := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		outputErrors <- journal.streamOutput(ctx, outputSends, outputReplies)
+	}()
+	defer func() { cancel(); <-done }()
+	sentOperations := make(map[string]time.Time)
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	var pending v2Report
@@ -214,6 +217,17 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 	inputReplies := make(chan v2InputACK, v2ProcessSlots*2)
 	cleanupReplies := make(chan v2CleanupResult, 1)
 	for socket.Err() == nil {
+		results, err := operations.results(ready.Generation, sentOperations)
+		if err != nil {
+			return err
+		}
+		for _, result := range results {
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+			if err := conn.WriteJSON(result); err != nil {
+				return err
+			}
+			sentOperations[result["operation_id"].(string)] = time.Now()
+		}
 		if ackQueued && journal.acked(pending) {
 			pending, ackQueued = v2Report{}, false
 		}
@@ -276,17 +290,37 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 				continue
 			}
 			switch frame.Type {
+			case "prepare_workspace", "put_file", "read_file", "promote_file":
+				if frame.JournalID != journal.id || frame.Operation == nil {
+					return v2ProtocolError{"Workspace operation journal mismatch"}
+				}
+				op := *frame.Operation
+				op.Type, op.Placement, op.Digest = frame.Type, frame.PlacementID, frame.SpecHash
+				if err := operations.submit(op); err != nil {
+					return err
+				}
+			case "workspace_operation_ack":
+				if frame.Operation == nil {
+					return v2ProtocolError{"Workspace operation ACK has no identity"}
+				}
+				if _, sent := sentOperations[frame.OperationID]; sent {
+					operations.acknowledge(frame.OperationID)
+					delete(sentOperations, frame.OperationID)
+				}
 			case "update_target":
-				if err := updates.handleTarget(frame.updateTarget, ready.Generation, supervisor.updateWork, func(status map[string]any) error {
+				work := func() string {
+					if operations.busy() {
+						return "active"
+					}
+					return supervisor.updateWork()
+				}
+				if err := updates.handleTarget(frame.updateTarget, ready.Generation, work, func(status map[string]any) error {
 					_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 					return conn.WriteJSON(status)
 				}); err != nil {
 					return err
 				}
 			case "output_ack":
-				if outputReplies == nil {
-					continue
-				}
 				select {
 				case outputReplies <- frame:
 				default:
@@ -380,7 +414,7 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 						return errors.New("v2 ACK queue full")
 					}
 				} else {
-					log.Printf("remote_agent_v2 event=ack_ignored generation=%d revision=%d", ready.Generation, frame.Revision)
+					log.Printf("remote_agent event=ack_ignored generation=%d revision=%d", ready.Generation, frame.Revision)
 				}
 			}
 		}

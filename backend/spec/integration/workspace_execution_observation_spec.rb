@@ -97,7 +97,7 @@ RSpec.describe "Workspace execution observation", type: :request do
   it "bounds native execution output chunks and advances byte cursors" do
     controller = Api::WorkspacesController.new
     bytes = "x" * (32 * 1024 + 17)
-    execution = WorkspaceExecution.new(stdout_data: bytes, state: "exited", ref: "WSE-native-output")
+    execution = WorkspaceExecution.new(stdout_data: bytes, state: "exited", ref: "WSE-native-output", v2_output_receipts: { "stdout" => { "status" => "complete" } })
 
     first = controller.send(:remote_output, execution, { "stream" => "stdout", "format" => "text" })
     expect(first.fetch("data").bytesize).to eq(16 * 1024)
@@ -148,15 +148,14 @@ RSpec.describe "Workspace execution observation", type: :request do
     expect(result.fetch("stream_complete")).to be(false)
   end
 
-  it "keeps unavailable pilot output distinct from a complete stream without exposing pilot mutations" do
-    agent = @user.remote_agents.create!(name: "Output pilot", platform: "linux", architecture: "amd64", supported_executors: [ "native" ],
+  it "keeps unavailable Remote Agent output distinct from a complete stream" do
+    agent = @user.remote_agents.create!(name: "Native output", platform: "linux", architecture: "amd64", supported_executors: [ "native" ],
       public_key: Base64.strict_encode64(Ed25519::SigningKey.generate.verify_key.to_bytes))
-    RemoteAgentV2.enable!(agent)
-    placement = RemoteAgentV2.provision!(agent)
-    execution = RemoteAgentV2.submit!(placement, argv: [ "/bin/true" ])
+    placement = create_remote_placement(agent, state: "ready", journal_id: SecureRandom.uuid)
+    execution = RemoteAgentRuntime.submit!(placement, argv: [ "/bin/true" ])
     path = "/api/workspace-executions/#{execution.ref}"
     get path, headers: json_headers(@raw_token)
-    expect(response).to have_http_status(:not_found)
+    expect(json_body).to include("state" => "queued", "started_at" => nil)
 
     execution.update!(state: "unknown", started_at: Time.current, stdout_data: "partial")
     post "#{path}/output", params: { stream: "stdout" }.to_json, headers: json_headers(@raw_token)
@@ -170,7 +169,7 @@ RSpec.describe "Workspace execution observation", type: :request do
     post "#{path}/output", params: { stream: "stdout" }.to_json, headers: json_headers(other_token)
     expect(response).to have_http_status(:not_found)
     post "#{path}/cancel", params: {}.to_json, headers: json_headers(@raw_token)
-    expect(response).to have_http_status(:not_found)
+    expect(json_body).to include("state" => "lost")
   end
 
   it "allocates compact public refs per user while keeping runner handles internal" do

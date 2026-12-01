@@ -48,7 +48,7 @@ func TestV2DarwinSpawnInheritsPinnedCwd(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec := v2ExecutionSpec{Invocation: &v2Invocation{Kind: "argv", Argv: []string{"marker"}}, Env: map[string]string{"PATH": "."}}
-	cmd := spec.command(workspace, cwd)
+	cmd := spec.command(workspace, cwd, false)
 	var output bytes.Buffer
 	cmd.Stdout = &output
 	if err := v2WithSpawnCwd(cwd, func() error { return (&v2ProcessIO{}).start(cmd) }); err != nil {
@@ -73,7 +73,7 @@ func TestV2DarwinPTYReportsOutput(t *testing.T) {
 	}
 	defer j.lock.Close()
 	command := fixtureV2Command()
-	command.SpecJSON = `{"argv":["/bin/sh","-c","echo controlling >/dev/tty && read -r line && printf 'read:%s\\n' \"$line\" >&2"],"pty":true,"stdin":"input\n","timeout_seconds":3}`
+	command.SpecJSON = `{"invocation":{"kind":"argv","argv":["/bin/sh","-c","echo controlling >/dev/tty && read -r line && printf 'read:%s\\n' \"$line\" >&2"]},"pty":true,"stdin":"input\n","timeout_seconds":3}`
 	command.SpecHash = fmt.Sprintf("%x", sha256.Sum256([]byte(command.SpecJSON)))
 	if err := j.claim(command); err != nil {
 		t.Fatal(err)

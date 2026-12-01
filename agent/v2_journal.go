@@ -17,9 +17,6 @@ import (
 	"time"
 )
 
-const v2JournalLimit = 128
-
-var v2UUID = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 var v2Signal = regexp.MustCompile(`^SIG[A-Z0-9]{1,16}$`)
 
 type v2Command struct {
@@ -59,13 +56,14 @@ type v2Entry struct {
 }
 
 type v2Journal struct {
-	id    string
-	root  string
-	lock  *os.File
-	disk  sync.Mutex
-	mu    sync.RWMutex // Held for in-memory publication, never for fsync.
-	items map[string]v2Entry
-	ready chan struct{}
+	client *Client
+	id     string
+	root   string
+	lock   *os.File
+	disk   sync.Mutex
+	mu     sync.RWMutex // Held for in-memory publication, never for fsync.
+	items  map[string]v2Entry
+	ready  chan struct{}
 }
 
 func openV2Journal(store Store) (*v2Journal, error) {
@@ -111,7 +109,7 @@ func (j *v2Journal) load() error {
 		}
 		ref := strings.TrimSuffix(file.Name(), ".json")
 		info, err := file.Info()
-		if err != nil || !info.Mode().IsRegular() || info.Size() > v2MaxFrame || !wssExecutionID.MatchString(ref) || len(j.items) >= v2JournalLimit {
+		if err != nil || !info.Mode().IsRegular() || info.Size() > v2MaxFrame || !wssExecutionID.MatchString(ref) {
 			return errors.New("invalid v2 journal entry")
 		}
 		data, err := os.ReadFile(filepath.Join(j.root, file.Name()))
@@ -145,8 +143,7 @@ func (j *v2Journal) loadIdentity() error {
 			return errors.New("v2 journal identity missing for existing claims")
 		}
 	}
-	// An empty or Stage 3 store may mint an identity. Rails will not transfer
-	// any command already offered to a different or unidentified journal.
+	// An empty journal mints its permanent identity before connecting.
 	j.id, err = v2NewID()
 	if err != nil {
 		return err
@@ -159,8 +156,7 @@ func (j *v2Journal) loadIdentity() error {
 
 func (j *v2Journal) recover() error {
 	for ref, entry := range j.items {
-		// Stage 3 claims have no separate spawn-intent marker.
-		if !entry.terminal() && (entry.ReceiptID == "" || entry.SpawnIntent) {
+		if !entry.terminal() && entry.SpawnIntent {
 			if err := j.append(ref, v2Report{Event: "unknown", Reason: "agent_restarted"}); err != nil {
 				return err
 			}
@@ -184,7 +180,7 @@ func (entry v2Entry) valid(ref string) bool {
 	if _, err := entry.Command.spec(); err != nil {
 		return false
 	}
-	if entry.ReceiptID == "" && entry.SpawnIntent || entry.ReceiptID != "" && !v2UUID.MatchString(entry.ReceiptID) {
+	if !v2UUID.MatchString(entry.ReceiptID) {
 		return false
 	}
 	for i, report := range entry.Reports {
@@ -197,7 +193,7 @@ func (entry v2Entry) valid(ref string) bool {
 		}
 		switch report.Event {
 		case "started":
-			if i != 0 || report.StartedAt == nil || (entry.ReceiptID != "" && !entry.SpawnIntent) {
+			if i != 0 || report.StartedAt == nil || !entry.SpawnIntent {
 				return false
 			}
 		case "finished":
@@ -213,7 +209,7 @@ func (entry v2Entry) valid(ref string) bool {
 				return false
 			}
 		case "unknown":
-			if (i == 1 && entry.Reports[0].Event != "started") || (entry.ReceiptID != "" && !entry.SpawnIntent) {
+			if (i == 1 && entry.Reports[0].Event != "started") || !entry.SpawnIntent {
 				return false
 			}
 		case "not_started", "failed_to_start":
@@ -238,11 +234,8 @@ func (j *v2Journal) claim(cmd v2Command) error {
 		if existing.Command != cmd {
 			return errors.New("v2 command identity conflict")
 		}
-		log.Printf("remote_agent_v2 event=command_replayed execution=%s spawn_intent=%t", cmd.ExecutionID, existing.SpawnIntent)
+		log.Printf("remote_agent event=command_replayed execution=%s spawn_intent=%t", cmd.ExecutionID, existing.SpawnIntent)
 		return nil
-	}
-	if len(j.items) >= v2JournalLimit {
-		return errors.New("v2 journal capacity reached")
 	}
 	receipt, err := v2NewID()
 	if err != nil {
@@ -275,7 +268,7 @@ func (j *v2Journal) boundClaim(frame v2Frame) (v2Entry, bool) {
 	entry := j.items[frame.ExecutionID]
 	cmd := entry.Command
 	return entry, entry.ReceiptID != "" && entry.ReceiptID == frame.ReceiptID && !entry.terminal() &&
-		cmd.CommandID == frame.CommandID && cmd.PlacementID == frame.PlacementID && cmd.SpecHash == frame.SpecHash
+		cmd.CommandID == frame.CommandID && cmd.PlacementID == frame.PlacementID && cmd.SpecHash == frame.v2Command.SpecHash
 }
 
 func (j *v2Journal) beginSpawn(claim v2Entry) (bool, error) {

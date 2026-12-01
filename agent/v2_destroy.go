@@ -42,7 +42,7 @@ func (s *v2Supervisor) cleanup(ctx context.Context, command v2Cleanup) string {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if err := s.journal.cleanWorkspace(ctx, command); err != nil {
-		log.Printf("remote_agent_v2 event=cleanup_pending placement=%s error_type=%T", command.Placement, err)
+		log.Printf("remote_agent event=cleanup_pending placement=%s error_type=%T", command.Placement, err)
 		return "pending"
 	}
 	return "confirmed"
@@ -51,17 +51,15 @@ func (s *v2Supervisor) cleanup(ctx context.Context, command v2Cleanup) string {
 func (j *v2Journal) stoppedPlacement(placement string) bool {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	observed := false
 	for _, entry := range j.items {
 		if entry.Command.PlacementID != placement {
 			continue
 		}
-		observed = true
 		if !entry.terminal() || entry.Reports[len(entry.Reports)-1].Event == "unknown" {
 			return false
 		}
 	}
-	return observed
+	return true
 }
 
 func (j *v2Journal) cleanWorkspace(ctx context.Context, command v2Cleanup) error {
@@ -86,6 +84,9 @@ func (j *v2Journal) cleanWorkspace(ctx context.Context, command v2Cleanup) error
 	workspaces, err := v2OpenCleanupDir(root, "workspaces")
 	if err == nil {
 		defer unix.Close(workspaces)
+		if err := v2RemoveWorkspaceDir(ctx, workspaces, workspaceStagingName(command.Placement), 0); err != nil {
+			return err
+		}
 		if err := v2RemoveWorkspaceDir(ctx, workspaces, command.Placement, 0); err != nil {
 			return err
 		}

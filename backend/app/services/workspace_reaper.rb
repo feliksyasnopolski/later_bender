@@ -8,7 +8,11 @@ class WorkspaceReaper
   end
 
   def call
-    Workspace.legacy.where("expires_at <= ?", @now).find_each do |workspace|
+    Workspace.where("expires_at <= ?", @now).find_each do |workspace|
+      if (placement = workspace.remote_workspace_placement)
+        RemoteAgentRuntime.destroy!(placement)
+        next
+      end
       begin
         WorkspaceRunnerClient.new.request(:delete, "/workspaces/#{workspace.runner_handle}") if workspace.runner_handle.present?
         workspace.destroy!

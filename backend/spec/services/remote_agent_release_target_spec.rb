@@ -6,18 +6,15 @@ RSpec.describe RemoteAgentReleaseTarget do
   let(:user) { User.create!(username: "release-fence", password: "password123") }
   let(:agent) do
     user.remote_agents.create!(name: "Native", platform: "linux", architecture: "amd64", supported_executors: [ "native" ],
-      public_key: "fixture-public-key", capabilities: { "execution_status_poll" => true })
+      public_key: "fixture-public-key")
   end
+
+  let(:journal) { SecureRandom.uuid }
 
   def new_session
-    RemoteAgentSession.issue!(remote_agent: agent).first
-  end
-
-  def legacy_placement
-    workspace = user.workspaces.create!(environment: "linux", architecture: "amd64", os_name: "linux", os_version: "test", shell: "/bin/sh",
-      workspace_root: "/workspace", state: "starting", last_activity_at: Time.current)
-    workspace.create_remote_workspace_placement!(remote_agent: agent, executor: "native", operation_id: "WSOP-#{SecureRandom.hex(16)}",
-      spec: { "executor" => "native" }, spec_hash: "fixture")
+    session, = RemoteAgentSession.issue!(remote_agent: agent)
+    RemoteAgentRuntime.attach!(session, journal_id: journal)
+    session
   end
 
   it "retains a single selection and validates the versioned URL" do
@@ -28,68 +25,65 @@ RSpec.describe RemoteAgentReleaseTarget do
     target = described_class.publish!(manifest_url)
     expect(described_class.publish!(manifest_url).directive_id).to eq(target.directive_id)
     expect { described_class.publish!(manifest_url.sub("1.2.3", "1.2.4")) }.to raise_error(ArgumentError)
-    expect(RemoteAgentTransport.update_target(new_session, "v1.2.3")).to be_nil
+    expect(RemoteAgentRuntime.update_target(new_session, "v1.2.3")).to be_nil
     expect(agent.reload.update_fence).to be_nil
   end
 
-  it "fences legacy work across sessions but accepts outstanding results and replays the target" do
-    agent.update!(capabilities: agent.capabilities.merge("https_workspace_files" => true))
+  it "fences workspace operations across sessions but accepts outstanding results and replays the target" do
     session = new_session
-    issued = legacy_placement
-    issued_frame = RemoteAgentTransport.operations(session).fetch("operations").sole
-    pending = legacy_placement
+    issued = create_remote_placement(agent)
+    issued_frame = RemoteAgentWorkspaceOperations.offer(session, skip: [])
+    pending = create_remote_placement(agent)
     data = issued.workspace.remote_workspace_operations.create!(operation_id: "WSOP-#{SecureRandom.hex(16)}",
       kind: "read_file", spec: { "path" => "notes" }, spec_hash: "fixture")
 
     target = described_class.publish!(manifest_url)
-    frame = RemoteAgentTransport.update_target(session, "v1.2.2")
+    frame = RemoteAgentRuntime.update_target(session, "v1.2.2")
     expect(frame).to include("directive_id" => target.directive_id, "manifest_url" => manifest_url)
     expect(agent.reload.update_fence).to eq(target.directive_id)
-    expect(RemoteAgentTransport.operations(session)).to eq("operations" => [])
+    expect(RemoteAgentWorkspaceOperations.offer(session, skip: [])).to be_nil
     expect(pending.reload.state).to eq("pending")
     expect(data.reload.state).to eq("pending")
-    result = issued_frame.slice("workspace", "operation_id", "spec_hash").merge("status" => "prepared")
-    RemoteAgentTransport.result(session, issued.operation_id, result)
+    result = issued_frame.slice("generation", "workspace", "placement_id", "operation_id", "spec_hash").merge("type" => "workspace_operation_result", "kind" => "prepare_workspace", "status" => "prepared")
+    RemoteAgentWorkspaceOperations.result(session, result)
     expect(issued.reload.state).to eq("ready")
 
     replacement = new_session
-    expect(RemoteAgentTransport.operations(replacement)).to eq("operations" => [])
-    expect(RemoteAgentTransport.update_target(replacement, "v1.2.2")).to eq(frame.merge("generation" => replacement.generation))
+    expect(RemoteAgentWorkspaceOperations.offer(replacement, skip: [])).to be_nil
+    expect(RemoteAgentRuntime.update_target(replacement, "v1.2.2")).to eq(frame.merge("generation" => replacement.generation))
     status = { "type" => "update_status", "directive_id" => target.directive_id, "generation" => replacement.generation,
       "stage" => "staged", "work" => "idle" }
-    expect { RemoteAgentTransport.record_update_status!(session, status) }.to raise_error(SecurityError)
-    expect { RemoteAgentTransport.record_update_status!(replacement, status.merge("log" => "secret")) }.to raise_error(ArgumentError)
-    RemoteAgentTransport.record_update_status!(replacement, status)
+    expect { RemoteAgentRuntime.record_update_status!(session, status) }.to raise_error(RemoteAgentRuntime::Unauthorized)
+    expect { RemoteAgentRuntime.record_update_status!(replacement, status.merge("log" => "secret")) }.to raise_error(RemoteAgentRuntime::Invalid)
+    RemoteAgentRuntime.record_update_status!(replacement, status)
     expect(agent.reload.update_observation).to include(status.slice("generation", "stage", "work"))
     expect(agent.update_fence).to eq(target.directive_id)
     installed = new_session
-    expect { RemoteAgentTransport.update_target(replacement, "v1.2.3") }.to raise_error(SecurityError)
-    expect(RemoteAgentTransport.update_target(installed, "v1.2.3")).to be_nil
-    RemoteAgentTransport.record_update_status!(installed, status.merge("generation" => installed.generation))
+    expect { RemoteAgentRuntime.update_target(replacement, "v1.2.3") }.to raise_error(RemoteAgentRuntime::Unauthorized)
+    expect(RemoteAgentRuntime.update_target(installed, "v1.2.3")).to be_nil
+    RemoteAgentRuntime.record_update_status!(installed, status.merge("generation" => installed.generation))
     expect(agent.reload).to have_attributes(update_fence: nil, update_observation: include(
       "stage" => "installed", "version" => "v1.2.3", "directive_id" => target.directive_id, "generation" => installed.generation))
-    expect(RemoteAgentTransport.operations(installed).fetch("operations")).to contain_exactly(
-      include("operation_id" => pending.operation_id), include("operation_id" => data.operation_id))
+    expect(RemoteAgentWorkspaceOperations.offer(installed, skip: [])).to include("operation_id" => pending.operation_id)
+    expect(RemoteAgentWorkspaceOperations.offer(installed, skip: [ pending.operation_id ])).to include("operation_id" => data.operation_id)
   end
 
-  it "defers v2 claims without recording grants and blocks further offers" do
-    RemoteAgentV2.enable!(agent)
-    placement = RemoteAgentV2.provision!(agent)
-    execution = RemoteAgentV2.submit!(placement, argv: [ "true" ])
+  it "defers execution claims without recording grants and blocks further offers" do
+    placement = create_remote_placement(agent, state: "ready", journal_id: journal)
+    execution = RemoteAgentRuntime.submit!(placement, argv: [ "true" ])
     session = new_session
-    RemoteAgentV2.attach!(session, journal_id: SecureRandom.uuid)
-    command = RemoteAgentV2.commands(session).sole
+    command = RemoteAgentRuntime.commands(session).sole
     claim = command.slice("generation", "execution_id", "command_id", "placement_id", "spec_hash")
       .merge("type" => "command_receipt", "receipt_id" => SecureRandom.uuid)
-    peer = RemoteAgentV2.submit!(placement, argv: [ "true" ])
+    peer = RemoteAgentRuntime.submit!(placement, argv: [ "true" ])
     described_class.publish!(manifest_url)
-    expect(RemoteAgentV2.update_target(session, "v1.2.2")).to include("manifest_url" => manifest_url)
-    expect(RemoteAgentV2.commands(session)).to be_empty
-    expect(RemoteAgentV2.accept_claim(session, claim)).to include("disposition" => "deferred")
+    expect(RemoteAgentRuntime.update_target(session, "v1.2.2")).to include("manifest_url" => manifest_url)
+    expect(RemoteAgentRuntime.commands(session)).to be_empty
+    expect(RemoteAgentRuntime.accept_claim(session, claim)).to include("disposition" => "deferred")
     expect(execution.reload.v2_claim_receipt_id).to be_nil
     expect(peer.reload.v2_offered_at).to be_nil
     described_class.withdraw!
-    expect(RemoteAgentV2.accept_claim(session, claim)).to include("disposition" => "authorized")
+    expect(RemoteAgentRuntime.accept_claim(session, claim)).to include("disposition" => "authorized")
   end
 
   context "with independent PostgreSQL connections" do
@@ -101,29 +95,27 @@ RSpec.describe RemoteAgentReleaseTarget do
       user.destroy!
     end
 
-    it "makes a competing legacy dispatch wait for fence commit and then see the fence" do
-      placement = legacy_placement
+    it "makes a competing workspace offer wait for fence commit and then see the fence" do
+      placement = create_remote_placement(agent)
       session = new_session
       described_class.publish!(manifest_url)
-      result = race_against_fence(-> { RemoteAgentTransport.update_target(session, "v1.2.2") }) do
-        RemoteAgentTransport.operations(session)
+      result = race_against_fence(-> { RemoteAgentRuntime.update_target(session, "v1.2.2") }) do
+        RemoteAgentWorkspaceOperations.offer(session, skip: [])
       end
-      expect(result).to eq("operations" => [])
+      expect(result).to be_nil
       expect(placement.reload.state).to eq("pending")
     end
 
-    it "serializes a v2 claim against the same fence as v2 offers" do
-      RemoteAgentV2.enable!(agent)
-      placement = RemoteAgentV2.provision!(agent)
-      execution = RemoteAgentV2.submit!(placement, argv: [ "true" ])
+    it "serializes a execution claim against the same fence as execution offers" do
+      placement = create_remote_placement(agent, state: "ready", journal_id: journal)
+      execution = RemoteAgentRuntime.submit!(placement, argv: [ "true" ])
       session = new_session
-      RemoteAgentV2.attach!(session, journal_id: SecureRandom.uuid)
-      command = RemoteAgentV2.commands(session).sole
+      command = RemoteAgentRuntime.commands(session).sole
       claim = command.slice("generation", "execution_id", "command_id", "placement_id", "spec_hash")
         .merge("type" => "command_receipt", "receipt_id" => SecureRandom.uuid)
       described_class.publish!(manifest_url)
-      result = race_against_fence(-> { RemoteAgentV2.update_target(session, "v1.2.2") }) do
-        RemoteAgentV2.accept_claim(session, claim)
+      result = race_against_fence(-> { RemoteAgentRuntime.update_target(session, "v1.2.2") }) do
+        RemoteAgentRuntime.accept_claim(session, claim)
       end
       expect(result).to include("disposition" => "deferred")
       expect(execution.reload.v2_claim_receipt_id).to be_nil

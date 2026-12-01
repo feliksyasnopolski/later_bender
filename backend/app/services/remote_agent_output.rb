@@ -1,4 +1,4 @@
-class RemoteAgentV2Output
+class RemoteAgentOutput
   CHUNK_BYTES = 8.kilobytes
   IDENTITY = %w[generation execution_id stream].freeze
   BASE_FIELDS = IDENTITY + %w[type placement_id start_command_id spec_hash]
@@ -8,13 +8,13 @@ class RemoteAgentV2Output
   # also keeps bytea and stream receipts consistent with readers' snapshots.
   def self.ingest(execution, frame)
     stream = frame["stream"]
-    raise RemoteAgentV2::Invalid unless %w[output_chunk output_end].include?(frame["type"]) && %w[stdout stderr].include?(stream) && execution.started_at?
+    raise RemoteAgentRuntime::Invalid unless %w[output_chunk output_end].include?(frame["type"]) && %w[stdout stderr].include?(stream) && execution.started_at?
 
     execution.with_lock do
       identity = frame.slice(*IDENTITY).merge("type" => "output_ack", "part" => frame.fetch("type"))
       bytes = execution.public_send("#{stream}_data").to_s.b
       receipt = execution.v2_output_receipts[stream]
-      if WorkspaceExecution::V2_FINISHED_STATES.include?(execution.state)
+      if WorkspaceExecution::REMOTE_FINISHED_STATES.include?(execution.state)
         manifest = execution.remote_execution_reports.order(revision: :desc).first&.evidence&.dig("output", stream)
       end
       if frame["type"] == "output_chunk"
@@ -28,11 +28,11 @@ class RemoteAgentV2Output
   def self.append(execution, frame, identity, stream, bytes, receipt, manifest)
     offset = frame["offset"]
     data = frame["data"]
-    raise RemoteAgentV2::Invalid unless (frame.keys - BASE_FIELDS).sort == %w[data offset] && offset.is_a?(Integer) && offset >= 0 &&
+    raise RemoteAgentRuntime::Invalid unless (frame.keys - BASE_FIELDS).sort == %w[data offset] && offset.is_a?(Integer) && offset >= 0 &&
       data.is_a?(String) && data.bytesize <= 4 * (CHUNK_BYTES + 2).div(3)
 
     chunk = Base64.strict_decode64(data)
-    raise RemoteAgentV2::Invalid unless chunk.bytesize.between?(1, CHUNK_BYTES) && offset + chunk.bytesize <= WorkspaceExecution::MAX_REMOTE_OUTPUT_BYTES
+    raise RemoteAgentRuntime::Invalid unless chunk.bytesize.between?(1, CHUNK_BYTES) && offset + chunk.bytesize <= WorkspaceExecution::MAX_REMOTE_OUTPUT_BYTES
 
     ack = identity.merge("offset" => offset, "byte_count" => chunk.bytesize)
     size = bytes.bytesize
@@ -49,20 +49,20 @@ class RemoteAgentV2Output
     end
     ack.merge("disposition" => "committed", "next_offset" => bytes.bytesize)
   rescue ArgumentError
-    raise RemoteAgentV2::Invalid
+    raise RemoteAgentRuntime::Invalid
   end
 
   def self.finish(execution, frame, identity, stream, bytes, receipt, manifest)
     result = frame.slice("status", "sha256")
     case result["status"]
     when "complete"
-      raise RemoteAgentV2::Invalid unless (frame.keys - BASE_FIELDS).sort == %w[sha256 status] && result["sha256"].is_a?(String) && DIGEST.match?(result["sha256"])
+      raise RemoteAgentRuntime::Invalid unless (frame.keys - BASE_FIELDS).sort == %w[sha256 status] && result["sha256"].is_a?(String) && DIGEST.match?(result["sha256"])
     when "unavailable"
-      raise RemoteAgentV2::Invalid unless (frame.keys - BASE_FIELDS) == [ "status" ]
+      raise RemoteAgentRuntime::Invalid unless (frame.keys - BASE_FIELDS) == [ "status" ]
     else
-      raise RemoteAgentV2::Invalid
+      raise RemoteAgentRuntime::Invalid
     end
-    raise RemoteAgentV2::Invalid unless manifest
+    raise RemoteAgentRuntime::Invalid unless manifest
 
     ack = identity.merge(result)
     return ack.merge("disposition" => receipt == result ? "committed" : "settled") if receipt

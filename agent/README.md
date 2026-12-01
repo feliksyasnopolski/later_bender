@@ -1,11 +1,10 @@
 # Later Bender Remote Agent
 
-This is the minimal native Remote Agent runtime. It implements enrollment,
-Ed25519 session authentication, outbound WSS heartbeat/dispatch, native Workspace
-preparation/destruction, and native command execution. Native commands run as
-the Agent OS user in the prepared Workspace root. Process-group cancellation
-and timeout are best-effort; native execution is not a sandbox and daemonized
-or escaped descendants are not universally controlled.
+The native Remote Agent runs on Linux and macOS. It implements Workspace
+preparation and cleanup, journaled and supervised execution, and HTTPS File
+transfers. Native commands run as the agent OS user. Windows builds support
+shared tooling including `version` and signed `stage-update`; they do not run
+the native execution service.
 
 Build and run manually:
 
@@ -27,14 +26,14 @@ for detecting transfer errors but is not a signature.
 
 The default state directory is the user config directory under
 `later-bender-agent`; tests and dogfood can override it with `-state`. The
-private key and metadata use mode `0600`, and Workspace state is stored below
-`workspaces/WS-N/` with a durable `metadata.json` and `root/` directory.
+private key and journal metadata use mode `0600`. The journal and managed
+Workspace directories live under `<state>/v2/`; the directory name is retained
+for existing journal state.
 
-Enrollment and challenge authentication remain HTTPS. After authentication,
-the Agent opens `wss://.../api/remote-agent/stream`. Rails sends provider
-operations over that connection and the Agent returns receipts/results over
-the same connection. Canonical state and reconciliation remain in Rails and
-PostgreSQL; bulk File and Credential paths remain HTTPS.
+Enrollment and challenge authentication use HTTPS. After authentication,
+the agent opens `wss://.../api/remote-agent/stream`. See the
+[Remote Agent runtime](../docs/remote-agent-runtime.md) for session, execution,
+File transfer, and cleanup behavior.
 
 ## Signed releases and staging (LB-135)
 

@@ -22,10 +22,6 @@ type v2Invocation struct {
 
 func (spec v2ExecutionSpec) validInvocation() bool {
 	if spec.Invocation == nil {
-		// Journal entries from earlier checkpoints used bare absolute argv.
-		return validV2Argv(spec.Argv) && filepath.IsAbs(spec.Argv[0])
-	}
-	if spec.Argv != nil {
 		return false
 	}
 	invocation := spec.Invocation
@@ -67,13 +63,20 @@ func v2RelativeCwd(cwd string) (string, error) {
 // so a rename cannot replace the checked cwd with a symlink. Native execution
 // is not a sandbox.
 func openV2Cwd(root, placement, relative string) (*os.File, error) {
+	return openPinnedCwd(root, filepath.Join("workspaces", placement, relative), 2)
+}
+
+func openPinnedCwd(root, relative string, create int) (*os.File, error) {
 	const flags = v2CwdOpenMode | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 	fd, err := unix.Open(root, flags, 0)
 	if err != nil {
 		return nil, err
 	}
-	for i, component := range strings.Split(filepath.Join("workspaces", placement, relative), "/") {
-		if i < 2 {
+	for i, component := range strings.Split(relative, "/") {
+		if component == "" {
+			continue
+		}
+		if i < create {
 			if err := unix.Mkdirat(fd, component, 0700); err != nil && err != unix.EEXIST {
 				unix.Close(fd)
 				return nil, err
@@ -89,16 +92,13 @@ func openV2Cwd(root, placement, relative string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), "workspace cwd"), nil
 }
 
-func (spec v2ExecutionSpec) command(workspace string, cwd *os.File) *exec.Cmd {
-	argv := spec.Argv
-	if spec.Invocation != nil {
-		argv = make([]string, 0, len(spec.Invocation.Argv))
-		if spec.Invocation.Kind == "shell" {
-			argv = shellInvocation(*spec.Invocation.Command, workspace, false)
-		} else {
-			for _, arg := range spec.Invocation.Argv {
-				argv = append(argv, nativeArgValue(arg, workspace, false))
-			}
+func (spec v2ExecutionSpec) command(workspace string, cwd *os.File, external bool) *exec.Cmd {
+	var argv []string
+	if spec.Invocation.Kind == "shell" {
+		argv = shellInvocation(*spec.Invocation.Command, workspace, external)
+	} else {
+		for _, arg := range spec.Invocation.Argv {
+			argv = append(argv, nativeArgValue(arg, workspace, external))
 		}
 	}
 	const defaultPath = "/usr/bin:/bin"

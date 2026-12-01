@@ -75,7 +75,7 @@ func TestRailsV2InvocationAndInputAcrossReconnect(t *testing.T) {
 	})
 	pilot.startAgent(t, "input-agent")
 	first := receiveFixtureEvent(t, ctx, ready)
-	provisioned := fixtureEval(t, pilot.fixture, `puts JSON.generate(key: RemoteAgentV2.provision!(RemoteAgent.find_by!(ref: "RA-1")).reporting_key)`)
+	provisioned := fixtureEval(t, pilot.fixture, `puts JSON.generate(key: prepare_fixture_workspace(RemoteAgent.find_by!(ref: "RA-1")).reporting_key)`)
 	root := filepath.Join(pilot.state, "v2", "workspaces", stringValue(provisioned["key"]))
 	sub := filepath.Join(root, "sub")
 	if err := os.MkdirAll(sub, 0700); err != nil {
@@ -96,7 +96,7 @@ done
 	}
 	refs := fixtureEval(t, pilot.fixture, `
 p = RemoteWorkspacePlacement.sole
-submit = ->(**spec) { RemoteAgentV2.submit!(p, timeout_seconds: 45, **spec).ref }
+submit = ->(**spec) { RemoteAgentRuntime.submit!(p, timeout_seconds: 45, **spec).ref }
 puts JSON.generate(
   pipe: submit.call(argv: ["consume"], cwd: "sub", env: { "PATH" => ".:/usr/bin", "MARKER" => "named-argv" }, stdin: "initial\n", interactive: true),
   once: submit.call(command: 'printf "%s\n" "$MARKER"; pwd -P; test "$PWD" = "$(cd /workspace/sub && pwd)" && cat; printf separate >&2',
@@ -114,7 +114,7 @@ puts JSON.generate(
 		receiveFixtureEvent(t, ctx, started)
 	}
 	queued := fixtureEval(t, pilot.fixture, `
-input = ->(seq, data) { RemoteAgentV2.input!(WorkspaceExecution.find_by!(sequence: seq), data:).operation_id }
+input = ->(seq, data) { RemoteAgentRuntime.input!(WorkspaceExecution.find_by!(sequence: seq), data:).operation_id }
 puts JSON.generate(blocked: input.call(5, "x" * 65_536), pipe: input.call(1, "normal\n"), tty: input.call(3, "second-tty\n"),
   binary: input.call(4, "\xff\0\x80a".b * 16_384))
 `)
@@ -130,7 +130,7 @@ puts JSON.generate(blocked: input.call(5, "x" * 65_536), pipe: input.call(1, "no
 	}
 	fixtureEval(t, pilot.fixture, `
 raise "queued input claimed completion" unless RemoteWorkspaceOperation.order(:id).first.state == "running"
-RemoteAgentV2.cancel!(WorkspaceExecution.find_by!(sequence: 5))
+RemoteAgentRuntime.cancel!(WorkspaceExecution.find_by!(sequence: 5))
 session = RemoteAgentSession.sole
 deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
 until session.reload.last_heartbeat_at > session.v2_connected_at
@@ -144,7 +144,7 @@ puts "{}"
 	}
 	dropRef.Store(&pipe)
 	lost := fixtureEval(t, pilot.fixture, `
-op = RemoteAgentV2.input!(WorkspaceExecution.find_by!(sequence: 1), data: "lost-ack\n")
+op = RemoteAgentRuntime.input!(WorkspaceExecution.find_by!(sequence: 1), data: "lost-ack\n")
 puts JSON.generate(id: op.operation_id)
 `)
 	ack := receiveFixtureEvent(t, ctx, lostACK)
@@ -152,7 +152,7 @@ puts JSON.generate(id: op.operation_id)
 	if ack.ID != lost["id"] || !ack.Complete || ack.BytesWritten != len("lost-ack\n") || connected.Generation <= first.Generation || connected.JournalID != first.JournalID {
 		t.Fatalf("lost ACK did not follow one real write and reconnect: %+v, generation %d", ack, connected.Generation)
 	}
-	fixtureEval(t, pilot.fixture, `RemoteAgentV2.input!(WorkspaceExecution.find_by!(sequence: 1), data: "finish\n"); puts "{}"`)
+	fixtureEval(t, pilot.fixture, `RemoteAgentRuntime.input!(WorkspaceExecution.find_by!(sequence: 1), data: "finish\n"); puts "{}"`)
 	waitV2FixtureTerminal(t, ctx, pilot, pipe, true)
 	results := fixtureEval(t, pilot.fixture, `
 puts JSON.generate(executions: WorkspaceExecution.order(:sequence).map { |e| [e.state, e.exit_code, Base64.strict_encode64(e.stdout_data.to_s), Base64.strict_encode64(e.stderr_data.to_s)] },

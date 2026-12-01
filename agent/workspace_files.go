@@ -27,13 +27,19 @@ const (
 	transferPrefix     = ".later-bender-transfer-"
 )
 
+type Operation struct {
+	Workspace     string         `json:"workspace"`
+	OperationID   string         `json:"operation_id"`
+	Digest        string         `json:"-"`
+	Spec          map[string]any `json:"spec"`
+	TransferGrant string         `json:"transfer_grant"`
+	Type          string         `json:"-"`
+	Placement     string         `json:"-"`
+}
+
 type workspaceFileError string
 
 func (e workspaceFileError) Error() string { return string(e) }
-
-func isWorkspaceFileOperation(kind string) bool {
-	return kind == "put_file" || kind == "read_file" || kind == "promote_file"
-}
 
 const (
 	fileUnavailable workspaceFileError = "workspace_unavailable"
@@ -52,7 +58,7 @@ func remoteFileOperation(ctx context.Context, c *Client, store Store, op Operati
 	if err != nil {
 		return nil, err
 	}
-	root, err := openWorkspaceFiles(store, op.Workspace)
+	root, err := openWorkspaceFiles(store, op.Placement)
 	if err != nil {
 		return nil, err
 	}
@@ -106,8 +112,8 @@ func workspaceFilePath(value string) (string, error) {
 	return name, nil
 }
 
-func openWorkspaceFiles(store Store, ref string) (*os.Root, error) {
-	if !validWorkspaceRef(ref) {
+func openWorkspaceFiles(store Store, placement string) (*os.Root, error) {
+	if !v2UUID.MatchString(placement) {
 		return nil, filePathInvalid
 	}
 	state, err := os.OpenRoot(store.Dir)
@@ -115,7 +121,7 @@ func openWorkspaceFiles(store Store, ref string) (*os.Root, error) {
 		return nil, fileUnavailable
 	}
 	defer state.Close()
-	name := filepath.Join("workspaces", ref, "root")
+	name := filepath.Join("workspaces", placement)
 	if err := checkWorkspacePath(state, name, false); err != nil {
 		return nil, err
 	}

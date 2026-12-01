@@ -67,9 +67,7 @@ func TestRailsV2OutputResumesAfterCommitAndRestart(t *testing.T) {
 			return client.WriteMessage(kind, raw) == nil
 		})
 	process, _, exited := pilot.startAgent(t, "output-agent-before-restart")
-	if handshake := receiveFixtureEvent(t, ctx, ready); !handshake.OutputChunks {
-		t.Fatal("output protocol was not enabled")
-	}
+	receiveFixtureEvent(t, ctx, ready)
 	submission := pilot.submit(t, `printf '\000\377\303\251'; while [ ! -f release ]; do sleep 0.05; done; /usr/bin/head -c 1048576 /dev/zero; printf 'Grüße\n' >&2; exit 7`)
 	ref := stringValue(submission["ref"])
 	api := railsFixtureAPI{base: pilot.url, token: pilot.fixture.tokens.APIToken, client: &http.Client{Timeout: 5 * time.Second}}

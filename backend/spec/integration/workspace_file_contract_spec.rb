@@ -68,7 +68,7 @@ RSpec.describe "Workspace file and transcript contracts", type: :request do
     allow_any_instance_of(Api::WorkspacesController).to receive(:observe_remote_operation) do |_controller, **_kwargs, &condition|
       operation = workspace.remote_workspace_operations.order(:created_at).last
       operation.update!(state: "running")
-      session, = RemoteAgentSession.issue!(remote_agent: workspace.remote_workspace_placement.remote_agent)
+      session, = attach_file_session(workspace.remote_workspace_placement)
       RemoteWorkspaceFiles.accept_read!(operation, session, StringIO.new({ format: "text", data: "hello", chunk_byte_size: 5, total_byte_size: 5 }.to_json))
       condition.call
     end
@@ -99,7 +99,7 @@ RSpec.describe "Workspace file and transcript contracts", type: :request do
     file = create_file(bytes)
     workspace = create_remote_workspace
     agent = workspace.remote_workspace_placement.remote_agent
-    _, token = RemoteAgentSession.issue!(remote_agent: agent)
+    _, token = attach_file_session(workspace.remote_workspace_placement)
     operation = file_operation(workspace, "put_file", { "file" => file.ref, "stored_file_id" => file.id, "byte_size" => file.byte_size, "sha256" => file.sha256 })
     other_operation = file_operation(workspace, "put_file", operation.spec)
     headers = file_headers(operation, token)
@@ -129,16 +129,20 @@ RSpec.describe "Workspace file and transcript contracts", type: :request do
       expect(response).to have_http_status(:not_found)
     end
 
-    _, replacement = RemoteAgentSession.issue!(remote_agent: agent)
+    wrong_session, wrong_journal = RemoteAgentSession.issue!(remote_agent: agent)
+    RemoteAgentRuntime.attach!(wrong_session, journal_id: SecureRandom.uuid)
     get("#{route}/#{file.ref}", headers:)
     expect(response).to have_http_status(:unauthorized)
+    get "#{route}/#{file.ref}", headers: headers.merge("Authorization" => "Bearer #{wrong_journal}")
+    expect(response).to have_http_status(:not_found)
+    _, replacement = attach_file_session(workspace.remote_workspace_placement)
     get "#{route}/#{file.ref}", headers: headers.merge("Authorization" => "Bearer #{replacement}")
     expect(response).to have_http_status(:ok)
   end
 
   it "rejects incomplete or corrupt uploads and keeps one verified File and transcript event on replay" do
     workspace = create_remote_workspace
-    _, token = RemoteAgentSession.issue!(remote_agent: workspace.remote_workspace_placement.remote_agent)
+    _, token = attach_file_session(workspace.remote_workspace_placement)
     operation = file_operation(workspace, "promote_file", { "path" => "result.bin", "project_id" => @project.id })
     bytes = "\x00\xffoutput".b
     headers = file_headers(operation, token).merge("X-Byte-Size" => bytes.bytesize.to_s, "X-SHA256" => Digest::SHA256.hexdigest(bytes))
@@ -244,6 +248,12 @@ RSpec.describe "Workspace file and transcript contracts", type: :request do
 
   private
 
+  def attach_file_session(placement)
+    session, token = RemoteAgentSession.issue!(remote_agent: placement.remote_agent)
+    RemoteAgentRuntime.attach!(session, journal_id: placement.journal_id)
+    [ session, token ]
+  end
+
   def file_operation(workspace, kind, spec)
     workspace.remote_workspace_operations.create!(operation_id: "WSOP-#{SecureRandom.hex(16)}", kind:, spec:, state: "running", spec_hash: Digest::SHA256.hexdigest(spec.to_json))
   end
@@ -271,7 +281,7 @@ RSpec.describe "Workspace file and transcript contracts", type: :request do
     agent = user.remote_agents.create!(name: "Contract Agent", public_number: 1, public_key: Base64.strict_encode64(Ed25519::SigningKey.generate.verify_key.to_bytes), platform: "macos", architecture: "arm64", supported_executors: [ "native" ], capabilities: { "https_workspace_files" => true })
     allow_any_instance_of(RemoteAgent).to receive(:online?).and_return(true)
     workspace = user.workspaces.create!(state: "ready", environment: "macos", architecture: "arm64", os_name: "macOS", os_version: "unknown", shell: "/bin/bash", workspace_root: "/workspace", last_activity_at: Time.current)
-    workspace.create_remote_workspace_placement!(remote_agent: agent, executor: "native", operation_id: "WSOP-test", spec_hash: "a" * 64, spec: { "ready" => true }, state: "ready")
+    workspace.create_remote_workspace_placement!(remote_agent: agent, executor: "native", operation_id: "WSOP-test", spec_hash: "a" * 64, spec: { "ready" => true }, state: "ready", journal_id: SecureRandom.uuid)
     workspace
   end
 

@@ -36,7 +36,10 @@ func TestRailsNativeWorkspaceFilesHTTPS(t *testing.T) {
 	exact := bytes.Repeat([]byte{0, 0xff, 0xfe, 0x80, 'L', 'B', '\n'}, 48*1024)
 	digest := fmt.Sprintf("%x", sha256.Sum256(exact))
 	runFixtureCommand(t, fixture.command("bundle", "exec", "rails", "runner", `
-project = User.find_by!(username: "wss-fixture").projects.create!(name: "Files", slug: "files", shorthand: "FL")
+user = User.find_by!(username: "wss-fixture")
+project = user.projects.create!(name: "Files", slug: "files", shorthand: "FL")
+user.credentials.create!(name: "Environment", kind: "env", env_name: "LB_FIXTURE_ENV", secret: "binding-value")
+user.credentials.create!(name: "File", kind: "file", file_path: "/root/fixture", file_mode: 400, secret: "file-value")
 bytes = "\x00\xff\xfe\x80LB\n".b * (48 * 1024)
 file = StoredFileBytesCreator.call(project:, bytes:, filename: "input.bin")
 raise "Unexpected fixture File identity" unless file.ref == "FL-F1"
@@ -69,14 +72,22 @@ raise "Unexpected fixture File identity" unless file.ref == "FL-F1"
 	first, _, firstDone := startAgent("agent-files-before-restart")
 	api := railsFixtureAPI{base: proxy.URL, token: fixture.tokens.APIToken, client: proxy.Client()}
 	fixtureWait(t, ctx, "authenticated Agent socket", func() bool { return fault.connections.Load() == 1 })
-	workspace := api.request(t, http.MethodPost, "/api/workspaces", `{"target":"RA-1","executor":"native"}`)
+	workspace := api.request(t, http.MethodPost, "/api/workspaces", `{"target":"RA-1","executor":"native","credentials":["CRED-1","CRED-2"]}`)
 	if workspace["state"] != "ready" {
 		t.Fatalf("Workspace state = %v", workspace["state"])
 	}
 	ref := stringValue(workspace["ref"])
-	workspaceDir := (Store{Dir: state}).workspaceDir(ref)
-	dir := filepath.Join(workspaceDir, "root")
+	placement := fixtureEval(t, fixture, `puts JSON.generate(key: RemoteWorkspacePlacement.sole.reporting_key)`)
+	dir := filepath.Join(state, "v2", "workspaces", stringValue(placement["key"]))
 	apiPath := "/api/workspaces/" + ref
+	credentialProof := api.request(t, http.MethodPost, apiPath+"/executions", `{"command":"test \"$LB_FIXTURE_ENV\" = binding-\"value\" && test \"$LB_RUN_SECRET\" = execution-\"value\" && test \"$(cat root/fixture)\" = file-\"value\" && printf credential-ok","secret_env":{"LB_RUN_SECRET":"execution-value"}}`)
+	if mapValue(credentialProof["stdout"])["data"] != "credential-ok" || credentialProof["exit_code"] != float64(0) {
+		t.Fatal("existing credential bindings or secret_env were not available to the process")
+	}
+	entry, err := os.ReadFile(filepath.Join(state, "v2", stringValue(credentialProof["ref"])+".json"))
+	if err != nil || bytes.Contains(entry, []byte("execution-value")) {
+		t.Fatal("execution secret was present in the journal", err)
+	}
 	const fileRef = "FL-F1"
 	putPayload := func(name string, overwrite bool) string {
 		return fmt.Sprintf(`{"file":%q,"path":%q,"overwrite":%t}`, fileRef, name, overwrite)
@@ -217,16 +228,30 @@ puts JSON.generate(count: project.stored_files.count, sha256: Digest::SHA256.hex
 	fault.downloadMode.Store(fileDownloadStall)
 	go func() { putDone <- callFixtureFile(ctx, api, apiPath+"/files", putPayload("destroyed.bin", false)) }()
 	receiveFixtureEvent(t, ctx, fault.stalled)
-	destroy := api.request(t, http.MethodDelete, apiPath, "")
-	if destroy["destroyed"] != true {
-		t.Fatalf("destroy = %v", destroy)
-	}
-	assertFixtureFileAbsent(t, workspaceDir)
-	if got := receiveFixtureEvent(t, ctx, putDone); got.err != nil || got.status != http.StatusNotFound {
+	fixtureWait(t, ctx, "confirmed cleanup of Workspace with an active File operation", func() bool {
+		return api.request(t, http.MethodDelete, apiPath, "")["destroyed"] == true
+	})
+	assertFixtureFileAbsent(t, dir)
+	if got := receiveFixtureEvent(t, ctx, putDone); got.err != nil || got.status != http.StatusServiceUnavailable {
 		t.Fatalf("destroyed Workspace still reported an active import: %d %#v %v", got.status, got.body, got.err)
 	}
 	if got, err := os.ReadFile(outside); err != nil || string(got) != "outside" {
 		t.Fatal("Workspace operations changed an outside file")
+	}
+	external := filepath.Join(root, "external-workspace")
+	if err := os.Mkdir(external, 0700); err != nil {
+		t.Fatal(err)
+	}
+	externalRef := stringValue(api.request(t, http.MethodPost, "/api/workspaces", fmt.Sprintf(`{"target":"RA-1","resource_path":%q}`, external))["ref"])
+	externalAPI := "/api/workspaces/" + externalRef
+	if result := api.request(t, http.MethodPost, externalAPI+"/executions", fmt.Sprintf(`{"command":"printf external > sentinel","cwd":%q}`, external)); result["exit_code"] != float64(0) {
+		t.Fatal("external resource_path was not used for execution")
+	}
+	fixtureWait(t, ctx, "confirmed cleanup of an external Workspace", func() bool {
+		return api.request(t, http.MethodDelete, externalAPI, "")["destroyed"] == true
+	})
+	if got, err := os.ReadFile(filepath.Join(external, "sentinel")); err != nil || string(got) != "external" {
+		t.Fatal("Workspace cleanup removed an external directory or its contents")
 	}
 	for _, log := range []string{railsLog, agentLog} {
 		content, err := os.ReadFile(log)

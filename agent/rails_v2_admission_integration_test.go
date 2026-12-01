@@ -194,7 +194,6 @@ func newV2AdmissionFixture(t *testing.T, ctx context.Context, agentward, railswa
 	t.Cleanup(proxy.Close)
 	state := filepath.Join(root, "state")
 	runFixtureCommand(t, exec.CommandContext(ctx, binary, "enroll", "-server", proxy.URL, "-state", state, "-token", fixture.tokens.EnrollmentToken))
-	fixtureEval(t, fixture, `RemoteAgentV2.enable!(RemoteAgent.find_by!(ref: "RA-1")); puts "{}"`)
 	return v2AdmissionFixture{fixture: fixture, root: root, state: state, binary: binary, url: proxy.URL}
 }
 
@@ -214,7 +213,7 @@ func relayV2Frames(source, destination *websocket.Conn, number int32, forward v2
 
 func (pilot v2AdmissionFixture) startAgent(t *testing.T, name string) (*exec.Cmd, string, <-chan struct{}) {
 	t.Helper()
-	command := exec.Command(pilot.binary, "run", "-protocol", "v2", "-server", pilot.url, "-state", pilot.state)
+	command := exec.Command(pilot.binary, "run", "-server", pilot.url, "-state", pilot.state)
 	command.Env = append(os.Environ(), "GORACE=halt_on_error=1")
 	log, done := startControlledFixtureProcess(t, pilot.root, name, command)
 	return command, log, done
@@ -227,9 +226,9 @@ func (pilot v2AdmissionFixture) submit(t *testing.T, script string) map[string]a
 		t.Fatal(err)
 	}
 	return fixtureEval(t, pilot.fixture, strings.Replace(`
-placement = RemoteAgentV2.provision!(RemoteAgent.find_by!(ref: "RA-1"))
+placement = prepare_fixture_workspace(RemoteAgent.find_by!(ref: "RA-1"))
 argv = JSON.parse(Base64.strict_decode64("ARGV_FIXTURE").force_encoding("UTF-8"))
-execution = RemoteAgentV2.submit!(placement, argv:)
+execution = RemoteAgentRuntime.submit!(placement, argv:)
 puts JSON.generate(ref: execution.ref, placement: placement.reporting_key)
 `, "ARGV_FIXTURE", base64.StdEncoding.EncodeToString(argv), 1))
 }
@@ -239,7 +238,7 @@ func (pilot v2AdmissionFixture) result(t *testing.T) map[string]any {
 	return fixtureEval(t, pilot.fixture, `
 execution = WorkspaceExecution.sole
 events = execution.workspace.workspace_events.order(:sequence).map { |event| event.payload.fetch("state") }
-puts JSON.generate(projection: RemoteAgentV2.projection(execution), receipt_id: execution.v2_claim_receipt_id, still_authorized: execution.v2_admit_before > Time.current, started_in_window: execution.started_at && execution.started_at < execution.v2_admit_before, events:)
+puts JSON.generate(projection: RemoteAgentRuntime.projection(execution), receipt_id: execution.v2_claim_receipt_id, still_authorized: execution.v2_admit_before > Time.current, started_in_window: execution.started_at && execution.started_at < execution.v2_admit_before, events:)
 `)
 }
 

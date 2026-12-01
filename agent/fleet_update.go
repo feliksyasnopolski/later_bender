@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
-	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -201,29 +200,4 @@ func readStagedMetadata(dir, name string, limit int64) ([]byte, error) {
 	}
 	defer file.Close()
 	return io.ReadAll(io.LimitReader(file, limit+1))
-}
-
-// A legacy start intent without its original waiter may hide an orphan.
-// Do not infer death from a bare saved PID or from the socket becoming idle.
-func uncertainLegacyWork(store Store) bool {
-	entries, err := os.ReadDir(filepath.Join(store.Dir, "executions"))
-	if err != nil {
-		return !os.IsNotExist(err)
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(store.executionDir(entry.Name()), "metadata.json"))
-		var saved LocalExecution
-		if err != nil || json.Unmarshal(raw, &saved) != nil {
-			return true
-		}
-		switch saved.State {
-		case "exited", "timed_out", "cancelled", "lost":
-		default:
-			return true
-		}
-	}
-	return false
 }

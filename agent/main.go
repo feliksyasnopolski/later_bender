@@ -5,7 +5,6 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,7 +15,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -25,13 +23,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unicode"
-	"unicode/utf8"
-
-	"github.com/gorilla/websocket"
 )
-
-const protocolVersion = "later-bender-agent-auth-v1"
 
 // Version and Commit are set by the release build through Go linker flags.
 var Version = "dev"
@@ -44,74 +36,9 @@ type Identity struct {
 	PrivateKey string `json:"private_key"`
 }
 
-type Workspace struct {
-	Workspace    string    `json:"workspace"`
-	Executor     string    `json:"executor"`
-	Operation    string    `json:"operation_id"`
-	SpecHash     string    `json:"spec_hash"`
-	Root         string    `json:"root"`
-	ExecRoot     string    `json:"exec_root,omitempty"`
-	ExternalRoot bool      `json:"external_root,omitempty"`
-	PreparedAt   time.Time `json:"prepared_at"`
-}
-
 type Store struct{ Dir string }
 
-type LocalExecution struct {
-	Execution         string     `json:"execution"`
-	Workspace         string     `json:"workspace"`
-	SpecHash          string     `json:"spec_hash"`
-	State             string     `json:"state"`
-	PID               int        `json:"pid"`
-	ProcessGroup      int        `json:"process_group"`
-	StartedAt         time.Time  `json:"started_at"`
-	FinishedAt        *time.Time `json:"finished_at,omitempty"`
-	ExitCode          *int       `json:"exit_code,omitempty"`
-	TerminatingSignal string     `json:"terminating_signal,omitempty"`
-	Stdout            string     `json:"stdout"`
-	Stderr            string     `json:"stderr"`
-	PTY               bool       `json:"pty,omitempty"`
-	mu                sync.Mutex
-	cmd               *exec.Cmd
-	input             io.WriteCloser `json:"-"`
-	ptyFile           *os.File       `json:"-"`
-	outputDone        chan struct{}  `json:"-"`
-	timedOut          bool
-	cancelled         bool
-}
-
-type boundedOutput struct {
-	file    *os.File
-	written int
-}
-
-func (w *boundedOutput) Write(p []byte) (int, error) {
-	original := len(p)
-	if w.written >= 1024*1024 {
-		return original, nil
-	}
-	limit := 1024*1024 - w.written
-	if len(p) > limit {
-		p = p[:limit]
-	}
-	n, err := w.file.Write(p)
-	w.written += n
-	if n < len(p) {
-		return n, err
-	}
-	return original, err
-}
-
-var executionMu sync.Mutex
-var executions = map[string]*LocalExecution{}
-
-func (s Store) identityPath() string           { return filepath.Join(s.Dir, "identity.json") }
-func (s Store) workspaceDir(ref string) string { return filepath.Join(s.Dir, "workspaces", ref) }
-func (s Store) executionDir(ref string) string { return filepath.Join(s.Dir, "executions", ref) }
-func (s Store) retiredWorkspaceDir(ref, operation string) string {
-	digest := sha256.Sum256([]byte(operation))
-	return filepath.Join(s.Dir, "retired-workspaces", ref, fmt.Sprintf("%x", digest[:8]))
-}
+func (s Store) identityPath() string { return filepath.Join(s.Dir, "identity.json") }
 
 func (s Store) load() (*Identity, error) {
 	b, err := os.ReadFile(s.identityPath())
@@ -162,98 +89,6 @@ func (s Store) saveIdentity(id *Identity) error {
 	return atomicJSON(s.identityPath(), id, 0600)
 }
 
-func (s Store) loadWorkspace(ref string) (*Workspace, error) {
-	if !validWorkspaceRef(ref) {
-		return nil, errors.New("invalid Workspace ref")
-	}
-	b, err := os.ReadFile(filepath.Join(s.workspaceDir(ref), "metadata.json"))
-	if err != nil {
-		return nil, err
-	}
-	var w Workspace
-	if err := json.Unmarshal(b, &w); err != nil {
-		return nil, fmt.Errorf("invalid Workspace state: %w", err)
-	}
-	if w.Workspace != ref || w.Root != s.workspaceDir(ref) || w.SpecHash == "" {
-		return nil, errors.New("invalid Workspace state: inconsistent metadata")
-	}
-	return &w, nil
-}
-
-// prepare isolates every active ref and retires a prior incarnation on ref reuse.
-func (s Store) prepare(ref, executor, op, specHash string, specs ...map[string]any) (*Workspace, error) {
-	spec := map[string]any{}
-	if len(specs) > 0 && specs[0] != nil {
-		spec = specs[0]
-	}
-	if !validWorkspaceRef(ref) || executor != "native" || op == "" || specHash == "" {
-		return nil, errors.New("invalid prepare request")
-	}
-	if old, err := s.loadWorkspace(ref); err == nil {
-		if old.Operation == op {
-			if old.SpecHash != specHash || old.Executor != executor {
-				return nil, errors.New("Workspace already prepared with incompatible spec")
-			}
-			return old, nil
-		}
-		archive := s.retiredWorkspaceDir(ref, old.Operation)
-		if err := os.MkdirAll(filepath.Dir(archive), 0700); err != nil {
-			return nil, err
-		}
-		if _, err := os.Stat(archive); err == nil {
-			return nil, errors.New("stale Workspace state archive already exists")
-		} else if !os.IsNotExist(err) {
-			return nil, err
-		}
-		if err := os.Rename(s.workspaceDir(ref), archive); err != nil {
-			return nil, err
-		}
-	} else if !os.IsNotExist(err) {
-		return nil, err
-	}
-	dir := s.workspaceDir(ref)
-	root := filepath.Join(dir, "root")
-	if err := os.MkdirAll(root, 0700); err != nil {
-		return nil, err
-	}
-	w := &Workspace{Workspace: ref, Executor: executor, Operation: op, SpecHash: specHash, Root: dir, PreparedAt: time.Now().UTC()}
-	if requested, ok := spec["resource_path"].(string); ok && requested != "" {
-		if !filepath.IsAbs(requested) {
-			return nil, errors.New("resource_path must be absolute")
-		}
-		info, statErr := os.Stat(requested)
-		if statErr != nil || !info.IsDir() {
-			return nil, errors.New("resource_path must be an existing directory")
-		}
-		w.ExecRoot, w.ExternalRoot = filepath.Clean(requested), true
-	}
-	if err := atomicJSON(filepath.Join(dir, "metadata.json"), w, 0600); err != nil {
-		return nil, err
-	}
-	return w, nil
-}
-
-func (s Store) destroy(ref string) error {
-	if !validWorkspaceRef(ref) {
-		return errors.New("invalid Workspace ref")
-	}
-	state, err := os.OpenRoot(s.Dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	defer state.Close()
-	workspaces, err := openVerifiedRoot(state, "workspaces")
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	defer workspaces.Close()
-	return workspaces.RemoveAll(ref)
-}
-
 func validWorkspaceRef(ref string) bool {
 	if !strings.HasPrefix(ref, "WS-") || len(ref) < 4 || len(ref) > 80 {
 		return false
@@ -269,7 +104,6 @@ func validWorkspaceRef(ref string) bool {
 type Client struct {
 	Base      string
 	HTTP      *http.Client
-	Token     string
 	Session   string
 	sessionMu sync.RWMutex
 	updates   *agentUpdater
@@ -281,7 +115,7 @@ func (c *Client) session() string {
 	return c.Session
 }
 
-func (c *Client) post(ctx context.Context, path string, body any, auth bool, out any) error {
+func (c *Client) post(ctx context.Context, path string, body any, out any) error {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -291,17 +125,6 @@ func (c *Client) post(ctx context.Context, path string, body any, auth bool, out
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if auth {
-		req.Header.Set("Authorization", "Bearer "+c.session())
-	}
-	return c.do(req, out)
-}
-func (c *Client) get(ctx context.Context, path string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Base+path, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.session())
 	return c.do(req, out)
 }
 func (c *Client) do(req *http.Request, out any) error {
@@ -322,14 +145,16 @@ func (c *Client) do(req *http.Request, out any) error {
 
 func (c *Client) workspaceCredentials(ctx context.Context, workspace, execution string) (map[string]any, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Base+"/api/remote-agent/workspaces/"+url.PathEscape(workspace)+"/credentials", nil)
-	if err != nil {
-		return nil, err
+	if err != nil || req.URL.Scheme != "https" {
+		return nil, errors.New("Workspace credential delivery requires HTTPS")
 	}
 	req.Header.Set("Authorization", "Bearer "+c.session())
 	if execution != "" {
 		req.Header.Set("X-Remote-Execution-Id", execution)
 	}
-	resp, err := c.HTTP.Do(req)
+	client := *c.HTTP
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -359,7 +184,7 @@ type Advertisement struct {
 }
 
 func advertise(name string) Advertisement {
-	return Advertisement{Name: name, Platform: runtime.GOOS, Architecture: runtime.GOARCH, SupportedExecutors: []string{"native"}, Capabilities: map[string]any{"process_control": processControlCapability, "pty": ptySupported, "execution_status_poll": true, "https_workspace_files": true, "isolation": "none", "hardware_access": "host"}}
+	return Advertisement{Name: name, Platform: runtime.GOOS, Architecture: runtime.GOARCH, SupportedExecutors: []string{"native"}, Capabilities: map[string]any{"process_control": "process_group", "pty": true, "https_workspace_files": true, "isolation": "none", "hardware_access": "host"}}
 }
 
 func enroll(ctx context.Context, c *Client, store Store, name, token string) error {
@@ -377,7 +202,7 @@ func enroll(ctx context.Context, c *Client, store Store, name, token string) err
 	var result struct {
 		Ref string `json:"ref"`
 	}
-	if err := c.post(ctx, "/api/remote-agent/enroll", payload, false, &result); err != nil {
+	if err := c.post(ctx, "/api/remote-agent/enroll", payload, &result); err != nil {
 		return err
 	}
 	if result.Ref == "" {
@@ -391,7 +216,7 @@ func enroll(ctx context.Context, c *Client, store Store, name, token string) err
 	return nil
 }
 
-func authenticate(ctx context.Context, c *Client, id *Identity) (int, error) {
+func authenticate(ctx context.Context, c *Client, id *Identity) error {
 	var ch struct {
 		ChallengeID string `json:"challenge_id"`
 		Nonce       string `json:"nonce"`
@@ -399,426 +224,32 @@ func authenticate(ctx context.Context, c *Client, id *Identity) (int, error) {
 	}
 	keyBytes, _ := base64.StdEncoding.DecodeString(id.PrivateKey)
 	if len(keyBytes) != ed25519.PrivateKeySize {
-		return 0, errors.New("invalid Agent private key")
+		return errors.New("invalid Agent private key")
 	}
 	publicKey := ed25519.PrivateKey(keyBytes).Public().(ed25519.PublicKey)
 	if err := c.post(ctx, "/api/remote-agent/challenge", map[string]string{
 		"agent": id.Ref, "public_key": base64.StdEncoding.EncodeToString(publicKey),
-	}, false, &ch); err != nil {
-		return 0, err
+	}, &ch); err != nil {
+		return err
 	}
 	sig, err := ed25519.PrivateKey(keyBytes).Sign(rand.Reader, []byte(ch.SignedBytes), crypto.Hash(0))
 	if err != nil {
-		return 0, fmt.Errorf("sign challenge: %w", err)
+		return fmt.Errorf("sign challenge: %w", err)
 	}
 	var result struct {
 		SessionToken string `json:"session_token"`
-		Heartbeat    int    `json:"heartbeat_interval_seconds"`
 	}
 	payload := map[string]string{"agent": id.Ref, "challenge_id": ch.ChallengeID, "nonce": ch.Nonce, "signature": base64.StdEncoding.EncodeToString(sig)}
-	if err := c.post(ctx, "/api/remote-agent/authenticate", payload, false, &result); err != nil {
-		return 0, err
+	if err := c.post(ctx, "/api/remote-agent/authenticate", payload, &result); err != nil {
+		return err
 	}
 	if result.SessionToken == "" {
-		return 0, errors.New("authentication response omitted session token")
+		return errors.New("authentication response omitted session token")
 	}
 	c.sessionMu.Lock()
 	c.Session = result.SessionToken
 	c.sessionMu.Unlock()
-	if result.Heartbeat < 1 {
-		result.Heartbeat = 30
-	}
-	return result.Heartbeat, nil
-}
-
-type Operation struct {
-	Type          string         `json:"type"`
-	Workspace     string         `json:"workspace"`
-	OperationID   string         `json:"operation_id"`
-	Executor      string         `json:"executor"`
-	SpecHash      string         `json:"spec_hash"`
-	Spec          map[string]any `json:"spec"`
-	Execution     string         `json:"execution"`
-	TransferGrant string         `json:"transfer_grant"`
-}
-
-func failureFields(code, stage string, err error) map[string]string {
-	var cleaned strings.Builder
-	for _, r := range strings.ToValidUTF8(err.Error(), "�") {
-		if !unicode.IsPrint(r) {
-			r = ' '
-		}
-		if cleaned.Len()+utf8.RuneLen(r) > 500 {
-			break
-		}
-		cleaned.WriteRune(r)
-	}
-	message := strings.TrimSpace(cleaned.String())
-	if message == "" {
-		message = "Workspace operation failed"
-	}
-	return map[string]string{"code": code, "stage": stage, "message": message}
-}
-
-func (c *Client) result(ctx context.Context, op Operation, status string, extra map[string]string) error {
-	p := map[string]any{"operation_id": op.OperationID, "workspace": op.Workspace, "spec_hash": op.SpecHash, "status": status}
-	for k, v := range extra {
-		p[k] = v
-	}
-	return c.post(ctx, "/api/remote-agent/operations/"+url.PathEscape(op.OperationID)+"/result", p, true, &struct{}{})
-}
-
-func localExecution(op Operation) (*LocalExecution, bool) {
-	executionMu.Lock()
-	defer executionMu.Unlock()
-	e, ok := executions[op.Execution]
-	return e, ok
-}
-
-func pollNativeExecution(op Operation, s Store) (*LocalExecution, bool) {
-	if e, ok := localExecution(op); ok {
-		if e.Execution != op.Execution || e.Workspace != op.Workspace || e.SpecHash != op.SpecHash {
-			return nil, false
-		}
-		return e, true
-	}
-	b, err := os.ReadFile(filepath.Join(s.executionDir(op.Execution), "metadata.json"))
-	if err != nil {
-		return nil, false
-	}
-	var saved LocalExecution
-	if err := json.Unmarshal(b, &saved); err != nil || saved.Execution != op.Execution || saved.Workspace != op.Workspace || saved.SpecHash != op.SpecHash {
-		return nil, false
-	}
-	switch saved.State {
-	case "running", "starting", "exited", "timed_out", "cancelled", "lost":
-	default:
-		return nil, false
-	}
-	if saved.State == "running" || saved.State == "starting" {
-		// Without the original waiter and verified process identity, report lost
-		// without signaling the saved PID. The process can remain orphaned.
-		now := time.Now().UTC()
-		saved.State, saved.FinishedAt = "lost", &now
-	}
-	return &saved, true
-}
-
-func startNative(s Store, op Operation) (*LocalExecution, error) {
-	return startNativeWithClient(context.Background(), &Client{HTTP: http.DefaultClient}, s, op)
-}
-
-func startNativeWithClient(ctx context.Context, c *Client, s Store, op Operation) (*LocalExecution, error) {
-	if op.Execution == "" || op.SpecHash == "" || op.Executor != "native" {
-		return nil, errors.New("invalid execution request")
-	}
-	if e, ok := localExecution(op); ok {
-		if e.SpecHash != op.SpecHash || e.Workspace != op.Workspace {
-			return nil, errors.New("execution identity conflicts with existing spec")
-		}
-		e.mu.Lock()
-		if e.State == "running" && e.cmd == nil && !processIsAlive(e.PID) {
-			now := time.Now().UTC()
-			e.State, e.FinishedAt = "lost", &now
-			_ = atomicJSON(filepath.Join(s.executionDir(op.Execution), "metadata.json"), e, 0600)
-		}
-		e.mu.Unlock()
-		return e, nil
-	}
-	w, err := s.loadWorkspace(op.Workspace)
-	if err != nil {
-		return nil, err
-	}
-	if b, readErr := os.ReadFile(filepath.Join(s.executionDir(op.Execution), "metadata.json")); readErr == nil {
-		var existing LocalExecution
-		if jsonErr := json.Unmarshal(b, &existing); jsonErr == nil {
-			if existing.SpecHash != op.SpecHash || existing.Workspace != op.Workspace {
-				return nil, errors.New("execution identity conflicts with existing spec")
-			}
-			if existing.State == "running" {
-				// The process may have exited or the PID may have been reused since
-				// this metadata was written. Never signal an unverified PID.
-				now := time.Now().UTC()
-				existing.State = "lost"
-				existing.FinishedAt = &now
-				_ = atomicJSON(filepath.Join(s.executionDir(op.Execution), "metadata.json"), &existing, 0600)
-			} else if existing.State == "starting" {
-				// A crash may have happened after spawning but before persisting the
-				// PID. Never retry that identity: doing so could launch a duplicate.
-				now := time.Now().UTC()
-				existing.State, existing.FinishedAt = "lost", &now
-				_ = atomicJSON(filepath.Join(s.executionDir(op.Execution), "metadata.json"), &existing, 0600)
-			}
-			executionMu.Lock()
-			executions[op.Execution] = &existing
-			executionMu.Unlock()
-			return &existing, nil
-		}
-	}
-	invocation, ok := op.Spec["invocation"].(map[string]any)
-	if !ok {
-		return nil, errors.New("missing invocation")
-	}
-	var argv []string
-	root := filepath.Join(w.Root, "root")
-	executionRoot := root
-	if w.ExecRoot != "" {
-		executionRoot = w.ExecRoot
-	}
-	switch invocation["kind"] {
-	case "shell":
-		command, ok := invocation["command"].(string)
-		if !ok {
-			return nil, errors.New("invalid shell invocation")
-		}
-		argv = shellInvocation(command, executionRoot, w.ExternalRoot)
-	case "argv":
-		values, ok := invocation["argv"].([]any)
-		if !ok || len(values) == 0 {
-			return nil, errors.New("invalid argv invocation")
-		}
-		for _, value := range values {
-			item, ok := value.(string)
-			if !ok {
-				return nil, errors.New("invalid argv value")
-			}
-			argv = append(argv, nativeArgValue(item, executionRoot, w.ExternalRoot))
-		}
-	default:
-		return nil, errors.New("invalid invocation kind")
-	}
-	cwd, _ := op.Spec["cwd"].(string)
-	if cwd == "" || cwd == "/workspace" {
-		cwd = executionRoot
-	} else if strings.HasPrefix(cwd, "/workspace/") {
-		cwd = filepath.Join(executionRoot, strings.TrimPrefix(cwd, "/workspace/"))
-	} else if !filepath.IsAbs(cwd) {
-		cwd = filepath.Join(executionRoot, cwd)
-	}
-	clean, err := filepath.Abs(cwd)
-	if err != nil {
-		return nil, err
-	}
-	cwd = clean
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir = cwd
-	cmd.Env = os.Environ()
-	credentials := map[string]any{}
-	if c.Base != "" {
-		var credentialErr error
-		credentials, credentialErr = c.workspaceCredentials(ctx, op.Workspace, "")
-		if credentialErr != nil {
-			return nil, credentialErr
-		}
-	}
-	if credentials != nil {
-		if bindings, ok := credentials["__bindings"].([]any); ok {
-			for _, raw := range bindings {
-				binding, _ := raw.(map[string]any)
-				ref, _ := binding["ref"].(string)
-				secret, _ := credentials[ref].(string)
-				if binding["kind"] == "env" {
-					if name, ok := binding["env_name"].(string); ok {
-						cmd.Env = append(cmd.Env, name+"="+secret)
-					}
-				}
-			}
-		}
-	}
-	if env, ok := op.Spec["env"].(map[string]any); ok {
-		for key, value := range env {
-			val, ok := value.(string)
-			if !ok {
-				return nil, errors.New("invalid environment")
-			}
-			cmd.Env = append(cmd.Env, key+"="+val)
-		}
-	}
-	if secretEnv, fetchErr := c.workspaceCredentials(ctx, op.Workspace, op.Execution); c.Base != "" && fetchErr == nil {
-		for key, value := range secretEnv {
-			if secret, ok := value.(string); ok {
-				cmd.Env = append(cmd.Env, key+"="+secret)
-			}
-		}
-	} else if names, ok := op.Spec["secret_env_names"].([]any); ok && len(names) > 0 {
-		return nil, fetchErr
-	}
-	stdin, _ := op.Spec["stdin"].(string)
-	usePTY, _ := op.Spec["pty"].(bool)
-	if usePTY && !ptySupported {
-		return nil, errors.New("PTY execution is not supported on this platform")
-	}
-	var sessionInput io.WriteCloser
-	if !usePTY {
-		if persistent, _ := op.Spec["interactive"].(bool); persistent {
-			input, pipeErr := cmd.StdinPipe()
-			if pipeErr != nil {
-				return nil, pipeErr
-			}
-			sessionInput = input
-		} else if stdin != "" {
-			cmd.Stdin = strings.NewReader(stdin)
-		}
-	}
-	if err := os.MkdirAll(s.executionDir(op.Execution), 0700); err != nil {
-		return nil, err
-	}
-	out, err := os.OpenFile(filepath.Join(s.executionDir(op.Execution), "stdout"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-	if err != nil {
-		return nil, err
-	}
-	errout, err := os.OpenFile(filepath.Join(s.executionDir(op.Execution), "stderr"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-	if err != nil {
-		_ = out.Close()
-		return nil, err
-	}
-	cmd.Stdout, cmd.Stderr = &boundedOutput{file: out}, &boundedOutput{file: errout}
-	intent := &LocalExecution{Execution: op.Execution, Workspace: op.Workspace, SpecHash: op.SpecHash, State: "starting", StartedAt: time.Now().UTC(), Stdout: filepath.Join(s.executionDir(op.Execution), "stdout"), Stderr: filepath.Join(s.executionDir(op.Execution), "stderr")}
-	metadataPath := filepath.Join(s.executionDir(op.Execution), "metadata.json")
-	if err := atomicJSON(metadataPath, intent, 0600); err != nil {
-		_ = out.Close()
-		_ = errout.Close()
-		return nil, fmt.Errorf("persist execution start intent: %w", err)
-	}
-	ptyFile, err := startNativeCommand(cmd, usePTY)
-	if err != nil {
-		_ = out.Close()
-		_ = errout.Close()
-		_ = os.Remove(metadataPath)
-		return nil, fmt.Errorf("process spawn failed: %w", err)
-	}
-	e := &LocalExecution{Execution: op.Execution, Workspace: op.Workspace, SpecHash: op.SpecHash, State: "running", PID: cmd.Process.Pid, ProcessGroup: cmd.Process.Pid, StartedAt: time.Now().UTC(), Stdout: filepath.Join(s.executionDir(op.Execution), "stdout"), Stderr: filepath.Join(s.executionDir(op.Execution), "stderr"), cmd: cmd, PTY: usePTY, ptyFile: ptyFile}
-	if usePTY {
-		e.input = ptyFile
-		e.outputDone = make(chan struct{})
-		go func() { defer close(e.outputDone); _, _ = io.Copy(&boundedOutput{file: out}, ptyFile) }()
-		if stdin != "" {
-			_, _ = ptyFile.Write([]byte(stdin))
-		}
-	} else {
-		e.input = sessionInput
-		if stdin != "" && sessionInput != nil {
-			_, _ = sessionInput.Write([]byte(stdin))
-		}
-	}
-	executionMu.Lock()
-	executions[op.Execution] = e
-	executionMu.Unlock()
-	_ = atomicJSON(metadataPath, e, 0600)
-	go func() {
-		timeout := 0.0
-		if raw, ok := op.Spec["timeout_seconds"].(float64); ok {
-			timeout = raw
-		}
-		var timer *time.Timer
-		var timeoutC <-chan time.Time
-		if timeout > 0 {
-			timer = time.NewTimer(time.Duration(timeout * float64(time.Second)))
-			timeoutC = timer.C
-			defer timer.Stop()
-		}
-		done := make(chan error, 1)
-		go func() { done <- cmd.Wait() }()
-		select {
-		case <-done:
-		case <-timeoutC:
-			e.mu.Lock()
-			e.timedOut = true
-			e.mu.Unlock()
-			_ = terminateProcess(cmd.Process.Pid, false)
-			select {
-			case <-done:
-			case <-time.After(2 * time.Second):
-				_ = terminateProcess(cmd.Process.Pid, true)
-				<-done
-			}
-		}
-		if e.ptyFile != nil {
-			_ = e.ptyFile.Close()
-			if e.outputDone != nil {
-				<-e.outputDone
-			}
-		}
-		_ = out.Close()
-		_ = errout.Close()
-		now := time.Now().UTC()
-		code := cmd.ProcessState.ExitCode()
-		e.mu.Lock()
-		state := "exited"
-		if e.timedOut {
-			state = "timed_out"
-		}
-		if e.cancelled && !e.timedOut {
-			state = "cancelled"
-		}
-		e.State, e.FinishedAt, e.ExitCode = state, &now, &code
-		_ = atomicJSON(metadataPath, e, 0600)
-		e.mu.Unlock()
-	}()
-	return e, nil
-}
-
-func signalNative(e *LocalExecution) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.State != "running" {
-		return nil
-	}
-	e.cancelled = true
-	return terminateProcess(e.ProcessGroup, false)
-}
-
-func executionReport(e *LocalExecution) map[string]string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	read := func(path string) string {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return ""
-		}
-		if len(b) > 1024*1024 {
-			b = b[:1024*1024]
-		}
-		return base64.StdEncoding.EncodeToString(b)
-	}
-	result := map[string]string{"execution": e.Execution, "status": e.State, "stdout_base64": read(e.Stdout), "stderr_base64": read(e.Stderr)}
-	if e.ExitCode != nil {
-		result["exit_code"] = strconv.Itoa(*e.ExitCode)
-	}
-	if e.TerminatingSignal != "" {
-		result["terminating_signal"] = e.TerminatingSignal
-	}
-	return result
-}
-
-func remoteInputOperation(s Store, op Operation) (string, map[string]string, error) {
-	execution := stringValue(op.Spec["execution"])
-	e, ok := localExecution(Operation{Execution: execution})
-	if !ok {
-		if b, err := os.ReadFile(filepath.Join(s.executionDir(execution), "metadata.json")); err == nil {
-			var saved LocalExecution
-			if json.Unmarshal(b, &saved) == nil {
-				e = &saved
-				ok = true
-			}
-		}
-	}
-	if !ok {
-		return "failed", nil, errors.New("execution is not known locally")
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.State != "running" || e.input == nil {
-		return "failed", nil, errors.New("execution does not accept input")
-	}
-	data := stringValue(op.Spec["data"])
-	if len(data) > 65536 {
-		return "failed", nil, errors.New("input exceeds 64 KiB")
-	}
-	if _, err := e.input.Write([]byte(data)); err != nil {
-		return "failed", nil, err
-	}
-	return "succeeded", map[string]string{"execution": execution, "bytes_written": strconv.Itoa(len(data))}, nil
+	return nil
 }
 
 func numberValue(value any) int {
@@ -850,385 +281,6 @@ func rewriteNativePaths(value, root string) string {
 	return strings.ReplaceAll(value, "/workspace", root)
 }
 
-func provisionWorkspaceFiles(ctx context.Context, c *Client, s Store, ref string) error {
-	if c.Base == "" {
-		return nil
-	}
-	w, err := s.loadWorkspace(ref)
-	if err != nil {
-		return err
-	}
-	credentials, err := c.workspaceCredentials(ctx, ref, "")
-	if err != nil {
-		return err
-	}
-	bindings, _ := credentials["__bindings"].([]any)
-	type materialization struct {
-		path, secret string
-		mode         os.FileMode
-	}
-	materializations := make([]materialization, 0, len(bindings))
-	for _, raw := range bindings {
-		binding, _ := raw.(map[string]any)
-		if binding["kind"] != "file" {
-			continue
-		}
-		ref, _ := binding["ref"].(string)
-		secret, _ := credentials[ref].(string)
-		filePath, _ := binding["file_path"].(string)
-		filePath, err := credentialFileDestination(w, filePath)
-		if err != nil {
-			return err
-		}
-		mode := os.FileMode(0400)
-		if numberValue(binding["file_mode"]) == 600 {
-			mode = 0600
-		}
-		materializations = append(materializations, materialization{path: filePath, secret: secret, mode: mode})
-	}
-	for _, item := range materializations {
-		if err := ensureCredentialPathAvailable(w, item.path); err != nil {
-			return err
-		}
-	}
-	for _, item := range materializations {
-		if err := os.MkdirAll(filepath.Dir(item.path), 0700); err != nil {
-			return err
-		}
-		file, err := os.OpenFile(item.path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|credentialOpenFlags(), item.mode)
-		if err != nil {
-			return errors.New("credential target is not safely create-only")
-		}
-		if _, err := file.WriteString(item.secret); err != nil {
-			_ = file.Close()
-			return err
-		}
-		if err := file.Close(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func credentialFileDestination(w *Workspace, declared string) (string, error) {
-	if !strings.HasPrefix(declared, "/root/") {
-		return "", errors.New("credential path is outside the controlled native Workspace area")
-	}
-	path := filepath.Join(w.Root, "root", "root", strings.TrimPrefix(declared, "/root/"))
-	clean, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	root, err := filepath.Abs(filepath.Join(w.Root, "root", "root"))
-	if err != nil {
-		return "", err
-	}
-	if clean != root && !strings.HasPrefix(clean, root+string(filepath.Separator)) {
-		return "", errors.New("credential path escapes Workspace root")
-	}
-	return clean, nil
-}
-
-func ensureCredentialPathAvailable(w *Workspace, path string) error {
-	root, err := filepath.Abs(filepath.Join(w.Root, "root", "root"))
-	if err != nil {
-		return err
-	}
-	for current := path; current != root; current = filepath.Dir(current) {
-		if info, statErr := os.Lstat(current); statErr == nil {
-			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-				return errors.New("credential target path already exists or is unsafe")
-			}
-		} else if !os.IsNotExist(statErr) {
-			return statErr
-		}
-	}
-	return nil
-}
-
-const (
-	wsHeartbeatInterval = 10 * time.Second
-	wsHeartbeatDeadline = 5 * time.Second
-	wsMaxRTTSamples     = 8
-	wsOperationWorkers  = 4
-	wsOperationQueue    = 32
-)
-
-type wsMessage struct {
-	Type        string         `json:"type"`
-	ID          string         `json:"id,omitempty"`
-	Operation   map[string]any `json:"operation,omitempty"`
-	OperationID string         `json:"operation_id,omitempty"`
-	Payload     map[string]any `json:"-"`
-	Interval    int            `json:"heartbeat_interval_seconds,omitempty"`
-}
-
-type rttHealth struct {
-	samples  []time.Duration
-	degraded int
-}
-
-type operationOutcome struct {
-	op          Operation
-	payload     map[string]any
-	completedAt time.Time
-}
-
-type operationJob struct {
-	op          Operation
-	done        bool
-	payload     map[string]any
-	completedAt time.Time
-	cancel      context.CancelFunc
-	released    chan struct{}
-}
-
-// operationDispatcher outlives individual WebSocket connections. A connection
-// loss therefore does not restart an HTTP/file operation; its cached result is
-// offered on the next connection until the server acknowledges it.
-type operationDispatcher struct {
-	ctx           context.Context
-	client        *Client
-	store         Store
-	execute       func(Operation) map[string]any
-	mu            sync.Mutex
-	jobs          map[string]*operationJob
-	queue         chan Operation
-	ready         chan struct{}
-	uncertainWork bool
-}
-
-func newOperationDispatcher(ctx context.Context, client *Client, store Store) *operationDispatcher {
-	return newOperationDispatcherWithExecutor(ctx, client, store, nil)
-}
-
-func newOperationDispatcherWithExecutor(ctx context.Context, client *Client, store Store, execute func(Operation) map[string]any) *operationDispatcher {
-	d := &operationDispatcher{ctx: ctx, client: client, store: store, execute: execute, jobs: make(map[string]*operationJob), queue: make(chan Operation, wsOperationQueue), ready: make(chan struct{}, 1)}
-	for i := 0; i < wsOperationWorkers; i++ {
-		go d.worker()
-	}
-	return d
-}
-
-func (d *operationDispatcher) worker() {
-	for {
-		select {
-		case <-d.ctx.Done():
-			return
-		case op := <-d.queue:
-			d.mu.Lock()
-			job := d.jobs[op.OperationID]
-			if job == nil {
-				d.mu.Unlock()
-				continue
-			}
-			ctx := d.ctx
-			if isWorkspaceFileOperation(op.Type) {
-				ctx, job.cancel = context.WithCancel(ctx)
-				job.released = make(chan struct{})
-			}
-			d.mu.Unlock()
-			if op.Type == "destroy_workspace" {
-				// Close rooted handles before destroying the directory. Windows
-				// cannot remove a directory held open by a transfer.
-				for _, done := range d.cancelWorkspaceTransfers(op.Workspace, true) {
-					<-done
-				}
-			}
-			var payload map[string]any
-			if d.execute != nil {
-				payload = d.execute(op)
-			} else {
-				payload = operationResultPayload(ctx, d.client, d.store, op)
-			}
-			if job.cancel != nil {
-				job.cancel()
-				close(job.released)
-			}
-			d.mu.Lock()
-			if d.jobs[op.OperationID] == job {
-				job.payload = payload
-				job.done = true
-				job.completedAt = time.Now()
-			}
-			d.mu.Unlock()
-			select {
-			case d.ready <- struct{}{}:
-			default:
-			}
-		}
-	}
-}
-
-func (d *operationDispatcher) cancelWorkspaceTransfers(workspace string, discard bool) []chan struct{} {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	var released []chan struct{}
-	for id, job := range d.jobs {
-		if job.op.Workspace != workspace || !isWorkspaceFileOperation(job.op.Type) {
-			continue
-		}
-		if discard || job.cancel == nil {
-			delete(d.jobs, id)
-		}
-		if job.cancel != nil {
-			job.cancel()
-			released = append(released, job.released)
-		}
-	}
-	return released
-}
-
-func operationResultPayload(ctx context.Context, client *Client, store Store, op Operation) map[string]any {
-	status := "failed"
-	extra := map[string]string{"code": "workspace_operation_failed", "stage": op.Type}
-	err := handleOperationWithResult(ctx, client, store, op, func(resultStatus string, fields map[string]string) error {
-		status = resultStatus
-		extra = fields
-		return nil
-	})
-	if err != nil {
-		extra["message"] = err.Error()
-	}
-	payload := map[string]any{"type": "result", "operation_id": op.OperationID, "workspace": op.Workspace, "spec_hash": op.SpecHash, "status": status}
-	for key, value := range extra {
-		payload[key] = value
-	}
-	if op.Execution != "" {
-		payload["execution"] = op.Execution
-	}
-	return payload
-}
-
-func (d *operationDispatcher) submit(op Operation) error {
-	if op.OperationID == "" {
-		return errors.New("operation is missing operation_id")
-	}
-	d.mu.Lock()
-	if existing := d.jobs[op.OperationID]; existing != nil {
-		if existing.op.Workspace != op.Workspace || existing.op.SpecHash != op.SpecHash {
-			d.mu.Unlock()
-			return errors.New("operation ID was reused with different content")
-		}
-		if existing.op.Type == "start_execution" && op.Type == "poll_execution" && existing.done && existing.payload["status"] == "running" {
-			previousOp := existing.op
-			existing.op = op
-			existing.done = false
-			d.mu.Unlock()
-			select {
-			case d.queue <- op:
-				return nil
-			default:
-				d.mu.Lock()
-				if current := d.jobs[op.OperationID]; current != nil && current.op.Type == op.Type && !current.done {
-					current.op = previousOp
-					current.done = true
-				}
-				d.mu.Unlock()
-				return errors.New("operation queue is full; operation will be retried")
-			}
-		}
-		if existing.op.Type != op.Type {
-			d.mu.Unlock()
-			return errors.New("operation ID was reused with different content")
-		}
-		d.mu.Unlock()
-		select {
-		case d.ready <- struct{}{}:
-		default:
-		}
-		return nil
-	}
-	job := &operationJob{op: op}
-	d.jobs[op.OperationID] = job
-	d.mu.Unlock()
-	if op.Type == "destroy_workspace" {
-		// Cancel in-flight transfers even if all workers are busy and destroy
-		// cannot start immediately. The destroy worker waits for handles.
-		d.cancelWorkspaceTransfers(op.Workspace, false)
-	}
-	select {
-	case d.queue <- op:
-		return nil
-	case <-d.ctx.Done():
-		d.mu.Lock()
-		delete(d.jobs, op.OperationID)
-		d.mu.Unlock()
-		return d.ctx.Err()
-	default:
-		d.mu.Lock()
-		delete(d.jobs, op.OperationID)
-		d.mu.Unlock()
-		return errors.New("operation queue is full; operation will be retried")
-	}
-}
-
-func (d *operationDispatcher) completed() []operationOutcome {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	var outcomes []operationOutcome
-	for _, job := range d.jobs {
-		if job.done {
-			outcomes = append(outcomes, operationOutcome{op: job.op, payload: job.payload, completedAt: job.completedAt})
-		}
-	}
-	return outcomes
-}
-
-func (d *operationDispatcher) acknowledge(operationID string) {
-	d.mu.Lock()
-	delete(d.jobs, operationID)
-	d.mu.Unlock()
-}
-
-func (d *operationDispatcher) updateWork() string {
-	d.mu.Lock()
-	busy := len(d.jobs) != 0
-	d.mu.Unlock()
-	if busy {
-		return "active"
-	}
-	executionMu.Lock()
-	defer executionMu.Unlock()
-	for _, execution := range executions {
-		if !execution.mu.TryLock() {
-			return "active"
-		}
-		state := execution.State
-		execution.mu.Unlock()
-		if state == "running" || state == "starting" {
-			return "active"
-		}
-	}
-	if d.uncertainWork {
-		return "unknown"
-	}
-	return "idle"
-}
-
-func (h *rttHealth) observe(sample time.Duration) bool {
-	baseline := sample
-	if len(h.samples) > 0 {
-		var total time.Duration
-		for _, value := range h.samples {
-			total += value
-		}
-		baseline = total / time.Duration(len(h.samples))
-	}
-	if len(h.samples) < 2 || sample <= 2*baseline+250*time.Millisecond {
-		h.degraded = 0
-	} else {
-		h.degraded++
-	}
-	if h.degraded == 0 {
-		if len(h.samples) >= wsMaxRTTSamples {
-			h.samples = h.samples[1:]
-		}
-		h.samples = append(h.samples, sample)
-	}
-	return h.degraded >= 2
-}
-
 func websocketURL(base string) string {
 	u, err := url.Parse(base)
 	if err != nil {
@@ -1239,277 +291,9 @@ func websocketURL(base string) string {
 	} else {
 		u.Scheme = "ws"
 	}
-	u.Path = "/api/remote-agent/stream"
+	u.Path = agentStreamPath
 	u.RawQuery = ""
 	return u.String()
-}
-
-func run(ctx context.Context, c *Client, store Store, id *Identity) error {
-	backoff := time.Second
-	dispatcher := newOperationDispatcher(ctx, c, store)
-	if c.updates != nil {
-		dispatcher.uncertainWork = uncertainLegacyWork(store)
-	}
-	for {
-		if _, err := authenticate(ctx, c, id); err != nil {
-			log.Printf("remote_agent_wss event=authentication_failed agent=%q error_type=%T", id.Ref, err)
-			if err := waitBackoff(ctx, backoff); err != nil {
-				return err
-			}
-			backoff = minDuration(backoff*2, 30*time.Second)
-			continue
-		}
-		if err := runWSS(ctx, c, store, id, dispatcher); errors.Is(err, errUpdateActivated) {
-			return err
-		}
-		if err := waitBackoff(ctx, backoff); err != nil {
-			return err
-		}
-		backoff = minDuration(backoff*2, 30*time.Second)
-		if backoff >= 4*time.Second {
-			backoff = 2 * time.Second
-		}
-	}
-}
-
-func runWSS(ctx context.Context, c *Client, store Store, id *Identity, dispatcher *operationDispatcher) (returnErr error) {
-	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
-	header := http.Header{"Authorization": []string{"Bearer " + c.session()}}
-	c.updates.advertise(header)
-	conn, response, err := dialer.DialContext(ctx, websocketURL(c.Base), header)
-	diagnostics := newWSSDiagnostics(id, response)
-	if err != nil {
-		diagnostics.log.Warn("dial_failed", "error_type", fmt.Sprintf("%T", err))
-		return err
-	}
-	openedAt := time.Now()
-	diagnostics.log.Info("connection_opened", "pid", os.Getpid(), "build", Version, "commit", Commit)
-	defer conn.Close()
-	connectionDone := make(chan struct{})
-	defer close(connectionDone)
-	// This loop is the only writer of application frames.
-	send := func(frame string, value any) error {
-		started := time.Now()
-		err := conn.WriteJSON(value)
-		if elapsed := time.Since(started); elapsed >= wssSlowThreshold {
-			diagnostics.log.Warn("slow_frame_send", "frame", frame, "duration_ms", elapsed.Milliseconds(), "sent", err == nil)
-		}
-		return err
-	}
-	readCh := make(chan wsMessage, 16)
-	errCh := make(chan error, 1)
-	go func() {
-		for {
-			var raw map[string]any
-			if err := conn.ReadJSON(&raw); err != nil {
-				errCh <- err
-				return
-			}
-			message := wsMessage{Type: stringValue(raw["type"]), ID: stringValue(raw["id"]), OperationID: stringValue(raw["operation_id"]), Interval: intValue(raw["heartbeat_interval_seconds"]), Operation: mapValue(raw["operation"])}
-			message.Payload = raw
-			select {
-			case readCh <- message:
-			case <-connectionDone:
-				return
-			}
-		}
-	}()
-	heartbeat := time.NewTicker(wsHeartbeatInterval)
-	defer heartbeat.Stop()
-	lastPong := time.Now()
-	var lastMatchedPong time.Time
-	lastRTTMilliseconds := int64(-1)
-	lastPing := map[string]time.Time{}
-	sentResults := make(map[string]sentWSSResult)
-	var health rttHealth
-	closeReason := "write_error"
-	defer func() {
-		code, abnormal := websocketClose(returnErr)
-		diagnostics.log.Info("connection_closed", "reason", closeReason, "error_type", fmt.Sprintf("%T", returnErr), "close_code", code, "abnormal_close", abnormal,
-			"duration_ms", time.Since(openedAt).Milliseconds(), "liveness_age_ms", wssAge(lastPong),
-			"matched_pong_age_ms", wssAge(lastMatchedPong), "last_rtt_ms", lastRTTMilliseconds,
-			"read_queue_depth", len(readCh), "operation_queue_depth", len(dispatcher.queue), "unacknowledged_sends", len(sentResults))
-	}()
-	sendCompleted := func() error {
-		completed := dispatcher.completed()
-		for _, outcome := range completed {
-			if _, ok := sentResults[outcome.op.OperationID]; ok {
-				continue
-			}
-			result := sentWSSResult{sentAt: time.Now(), op: outcome.op, status: wssResultStatus(outcome.payload["status"])}
-			diagnostics.executionEvent("result_sending", result.op, result.status, false,
-				"result_age_ms", wssAge(outcome.completedAt), "completed_backlog", len(completed))
-			err := send("result", outcome.payload)
-			diagnostics.executionEvent("result_sent", result.op, result.status, result.status != "running" || err != nil,
-				"sent", err == nil, "duration_ms", wssAge(result.sentAt), "result_age_ms", wssAge(outcome.completedAt), "completed_backlog", len(completed))
-			if err != nil {
-				return err
-			}
-			sentResults[outcome.op.OperationID] = result
-		}
-		return nil
-	}
-	if err := sendCompleted(); err != nil {
-		return err
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			closeReason = "context_done"
-			return ctx.Err()
-		case err := <-errCh:
-			closeReason = "read_error"
-			return err
-		case <-dispatcher.ready:
-			if err := sendCompleted(); err != nil {
-				return err
-			}
-		case <-heartbeat.C:
-			if time.Since(lastPong) > wsHeartbeatInterval+wsHeartbeatDeadline {
-				closeReason = "heartbeat_deadline"
-				return errors.New("WSS heartbeat deadline exceeded")
-			}
-			pingID := fmt.Sprintf("%d", time.Now().UnixNano())
-			lastPing[pingID] = time.Now()
-			if err := send("ping", map[string]string{"type": "ping", "id": pingID}); err != nil {
-				return err
-			}
-			diagnostics.traceEvent("ping_sent", "duration_ms", wssAge(lastPing[pingID]))
-			if err := send("heartbeat", map[string]any{"type": "heartbeat", "name": id.Name, "platform": runtime.GOOS, "architecture": runtime.GOARCH, "supported_executors": []string{"native"}, "capabilities": advertise(id.Name).Capabilities}); err != nil {
-				return err
-			}
-			diagnostics.traceEvent("heartbeat_sent", "duration_ms", wssAge(lastPing[pingID]))
-		case message := <-readCh:
-			switch message.Type {
-			case "ready":
-			case "update_target":
-				target := updateTarget{stringValue(message.Payload["directive_id"]), stringValue(message.Payload["manifest_url"])}
-				generation, _ := message.Payload["generation"].(float64)
-				if err := c.updates.handleTarget(target, int64(generation), dispatcher.updateWork, func(status map[string]any) error {
-					return send("update_status", status)
-				}); err != nil {
-					return err
-				}
-			case "ping":
-				started := time.Now()
-				if err := send("pong", map[string]string{"type": "pong", "id": message.ID}); err != nil {
-					return err
-				}
-				diagnostics.traceEvent("pong_sent", "duration_ms", wssAge(started))
-			case "ack":
-				if result, ok := sentResults[message.OperationID]; ok {
-					diagnostics.executionEvent("ack_received", result.op, result.status, result.status != "running",
-						"last_result_send_age_ms", wssAge(result.sentAt))
-				} else {
-					diagnostics.traceEvent("ack_without_tracked_send", "operation_id", wssOperationID.FindString(message.OperationID))
-				}
-				dispatcher.acknowledge(message.OperationID)
-				delete(sentResults, message.OperationID)
-			case "operation":
-				b, _ := json.Marshal(message.Operation)
-				var op Operation
-				if err := json.Unmarshal(b, &op); err != nil {
-					closeReason = "invalid_operation"
-					return err
-				}
-				delete(sentResults, op.OperationID)
-				err := dispatcher.submit(op)
-				if err != nil {
-					diagnostics.log.Warn("operation_deferred", "operation_id", wssOperationID.FindString(op.OperationID), "operation_queue_depth", len(dispatcher.queue))
-				}
-				diagnostics.executionEvent("operation_received", op, "", op.Type == "start_execution",
-					"accepted_by_dispatcher", err == nil, "operation_queue_depth", len(dispatcher.queue))
-			case "pong":
-				lastPong = time.Now()
-				if sent, ok := lastPing[message.ID]; ok {
-					delete(lastPing, message.ID)
-					lastMatchedPong = lastPong
-					rtt := lastPong.Sub(sent)
-					lastRTTMilliseconds = rtt.Milliseconds()
-					diagnostics.traceEvent("pong_matched", "rtt_ms", lastRTTMilliseconds)
-					if health.observe(rtt) {
-						closeReason = "degraded_rtt"
-						return errors.New("sustained degraded WSS RTT")
-					}
-				} else {
-					diagnostics.traceEvent("pong_unmatched")
-				}
-			}
-		}
-	}
-}
-
-func handleOperationWithResult(ctx context.Context, c *Client, s Store, op Operation, result func(string, map[string]string) error) error {
-	switch op.Type {
-	case "put_file", "read_file", "promote_file":
-		extra, err := remoteFileOperation(ctx, c, s, op)
-		if err != nil {
-			return result("failed", map[string]string{"code": err.Error()})
-		}
-		return result("succeeded", extra)
-	case "input_execution":
-		status, extra, err := remoteInputOperation(s, op)
-		if err != nil {
-			if extra == nil {
-				extra = map[string]string{}
-			}
-			if extra["code"] == "" {
-				extra["message"] = err.Error()
-			}
-			return result("failed", extra)
-		}
-		return result(status, extra)
-	case "prepare_workspace":
-		w, err := s.prepare(op.Workspace, op.Executor, op.OperationID, op.SpecHash, op.Spec)
-		if err != nil {
-			return result("failed", failureFields("workspace_prepare_failed", "prepare", err))
-		}
-		if err := provisionWorkspaceFiles(ctx, c, s, op.Workspace); err != nil {
-			return result("failed", failureFields("workspace_prepare_failed", "materialize_workspace", err))
-		}
-		return result("prepared", map[string]string{"provider_workspace_ref": w.Root})
-	case "destroy_workspace":
-		if err := s.destroy(op.Workspace); err != nil {
-			return err
-		}
-		return result("destroyed", nil)
-	case "start_execution":
-		e, err := startNativeWithClient(ctx, c, s, op)
-		if err != nil {
-			code, stage := "execution_start_failed", "process_start"
-			if strings.Contains(err.Error(), "cwd escapes Workspace root") || strings.Contains(err.Error(), "invalid invocation") {
-				code, stage = "invalid_invocation", "validate_invocation"
-			} else if strings.Contains(err.Error(), "process spawn failed:") {
-				stage = "process_spawn"
-			}
-			fields := failureFields(code, stage, err)
-			fields["execution"] = op.Execution
-			return result("failed", fields)
-		}
-		report := executionReport(e)
-		return result(report["status"], report)
-	case "poll_execution":
-		e, _ := pollNativeExecution(op, s)
-		if e == nil {
-			return result("lost", map[string]string{"execution": op.Execution})
-		}
-		return result(executionReport(e)["status"], executionReport(e))
-	case "cancel_execution":
-		e, ok := localExecution(op)
-		if !ok {
-			// Do not report cancellation success for a process this Agent cannot
-			// signal. Mark it lost so the backend reaches an honest terminal state.
-			return result("lost", map[string]string{"execution": op.Execution})
-		}
-		if err := signalNative(e); err != nil {
-			return err
-		}
-		// The process waiter owns the terminal transition. Reporting cancelled
-		// here would claim success before the OS confirms that it exited.
-		return result("running", executionReport(e))
-	default:
-		return fmt.Errorf("unknown operation type %q", op.Type)
-	}
 }
 
 func waitBackoff(ctx context.Context, duration time.Duration) error {
@@ -1523,65 +307,7 @@ func waitBackoff(ctx context.Context, duration time.Duration) error {
 	}
 }
 
-func minDuration(a, b time.Duration) time.Duration {
-	if a < b {
-		return a
-	}
-	return b
-}
-func stringValue(v any) string      { value, _ := v.(string); return value }
-func intValue(v any) int            { value, _ := v.(float64); return int(value) }
-func mapValue(v any) map[string]any { value, _ := v.(map[string]any); return value }
-
-func handleOperation(ctx context.Context, c *Client, s Store, op Operation) error {
-	log.Printf("handling %s for %s", op.Type, op.Workspace)
-	switch op.Type {
-	case "put_file", "read_file", "promote_file", "input_execution":
-		return handleOperationWithResult(ctx, c, s, op, func(status string, extra map[string]string) error {
-			return c.result(ctx, op, status, extra)
-		})
-	case "prepare_workspace":
-		w, err := s.prepare(op.Workspace, op.Executor, op.OperationID, op.SpecHash, op.Spec)
-		if err != nil {
-			return err
-		}
-		if err := provisionWorkspaceFiles(ctx, c, s, op.Workspace); err != nil {
-			return err
-		}
-		return c.result(ctx, op, "prepared", map[string]string{"provider_workspace_ref": w.Root})
-	case "destroy_workspace":
-		if err := s.destroy(op.Workspace); err != nil {
-			return err
-		}
-		return c.result(ctx, op, "destroyed", nil)
-	case "start_execution":
-		e, err := startNativeWithClient(ctx, c, s, op)
-		if err != nil {
-			return c.result(ctx, op, "failed", map[string]string{"execution": op.Execution, "message": err.Error()})
-		}
-		extra := executionReport(e)
-		status := extra["status"]
-		return c.result(ctx, op, status, extra)
-	case "poll_execution":
-		e, ok := pollNativeExecution(op, s)
-		if !ok {
-			return c.result(ctx, op, "lost", map[string]string{"execution": op.Execution})
-		}
-		report := executionReport(e)
-		return c.result(ctx, op, report["status"], report)
-	case "cancel_execution":
-		e, ok := localExecution(op)
-		if !ok {
-			return errors.New("execution is not known locally")
-		}
-		if err := signalNative(e); err != nil {
-			return err
-		}
-		return c.result(ctx, op, "running", executionReport(e))
-	default:
-		return fmt.Errorf("unknown operation type %q", op.Type)
-	}
-}
+func stringValue(v any) string { value, _ := v.(string); return value }
 
 func defaultState() string {
 	d, err := os.UserConfigDir()
@@ -1606,12 +332,14 @@ func main() {
 		}
 		return
 	}
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		log.Fatal("Remote Agent enrollment and execution require Linux or macOS")
+	}
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	server := fs.String("server", "http://127.0.0.1:3000", "Later Bender API URL")
 	state := fs.String("state", defaultState(), "Agent state directory")
 	name := fs.String("name", "Later Bender Agent", "Agent name")
 	token := fs.String("token", "", "one-use enrollment token")
-	protocol := fs.String("protocol", "v1", "control protocol for run (v1 or v2)")
 	_ = fs.Parse(os.Args[2:])
 	c := &Client{Base: strings.TrimRight(*server, "/"), HTTP: &http.Client{Timeout: 20 * time.Second}}
 	s := Store{Dir: *state}
@@ -1634,19 +362,12 @@ func main() {
 	if id.ServerURL != c.Base {
 		log.Fatalf("state belongs to server %s", id.ServerURL)
 	}
+	shutdown, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	if strings.HasPrefix(websocketURL(c.Base), "wss://") {
-		c.updates = newAgentUpdater(ctx, s)
+		c.updates = newAgentUpdater(shutdown, s)
 	}
-	switch *protocol {
-	case "v1":
-		err = run(ctx, c, s, id)
-	case "v2":
-		shutdown, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-		err = runV2(shutdown, c, s, id)
-		stop()
-	default:
-		log.Fatal("unknown control protocol")
-	}
+	err = runAgent(shutdown, c, s, id)
 	if errors.Is(err, errUpdateActivated) {
 		log.Print(err)
 		return

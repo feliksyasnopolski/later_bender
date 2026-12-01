@@ -251,6 +251,8 @@ The control socket is transport, not truth. Stable operation identities and
 reconciliation make reconnect cheap; a replacement session fences the old one.
 Laptop sleep, network loss, or socket degradation are availability interruptions,
 not reasons to pretend a continuous execution session survived.
+See the [Remote Agent runtime](docs/remote-agent-runtime.md) for the execution,
+File transfer, and cleanup protocol.
 
 `<screenshot: Remote Agents page with an online native agent selected, capability facts, Administration actions, and the native-execution trust warning>`
 
@@ -261,11 +263,10 @@ targets and choose where to execute.
 ## Credentials
 
 Credentials are durable user-owned secret records with safe metadata and explicit
-Workspace bindings. Credential binding is currently implemented for hosted
-Workspaces; Remote Agent credential delivery is a later runtime slice.
+bindings for hosted and native Workspaces.
 
 The model can discover metadata such as `CRED-*` refs and choose which Credentials
-to bind when creating a hosted Workspace, but MCP does not provide a "read secret
+to bind when creating a Workspace, but MCP does not provide a "read secret
 value" tool. Secret values are injected only into the selected execution
 environment.
 
@@ -274,10 +275,10 @@ Current binding forms are:
 - environment variables;
 - controlled files under `/root/...` with explicit modes.
 
-Bindings are snapshotted for the hosted Workspace lifetime. Updating or deleting
-the source Credential does not silently mutate an already-running Workspace.
-Per-execution `secret_env` remains available for one-off hosted executions; the
-current native Remote Agent executor does not yet support it.
+Bindings are snapshotted for the Workspace lifetime. Updating or deleting the
+source Credential does not silently mutate an already-running Workspace. Native
+file bindings use the managed Workspace directory, even with an external
+`resource_path`. Per-execution `secret_env` is available for one-off executions.
 
 The practical boundary is intentional: a process running inside a Workspace that
 has been given a secret can use or reveal that secret. Later Bender prevents

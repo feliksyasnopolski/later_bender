@@ -23,13 +23,14 @@ class RemoteWorkspaceFiles
   end
 
   def self.authorize!(session:, workspace_ref:, operation_id:, kind:, grant:)
-    agent = RemoteAgentTransport.current_agent!(session)
-    workspace = agent.user.workspaces.legacy.find_by!(ref: workspace_ref)
-    operation = workspace.remote_workspace_operations.find_by!(operation_id:, kind:)
-    raise ActiveRecord::RecordNotFound unless ready?(workspace, agent) && operation.state.in?(%w[running succeeded])
-    raise ActiveRecord::RecordNotFound unless encryptor.decrypt_and_verify(grant) == scope(operation, agent)
+    RemoteAgentRuntime.with_session(session) do |agent|
+      workspace = agent.user.workspaces.find_by!(ref: workspace_ref)
+      operation = workspace.remote_workspace_operations.find_by!(operation_id:, kind:)
+      raise ActiveRecord::RecordNotFound unless ready?(workspace, agent, session.v2_journal_id) && operation.state.in?(%w[running succeeded])
+      raise ActiveRecord::RecordNotFound unless encryptor.decrypt_and_verify(grant) == scope(operation, agent)
 
-    operation
+      operation
+    end
   rescue ActiveSupport::MessageEncryptor::InvalidMessage
     raise ActiveRecord::RecordNotFound
   end
@@ -128,9 +129,8 @@ class RemoteWorkspaceFiles
   end
 
   def self.finish_http!(operation, session)
-    operation.workspace.with_lock do
-      agent = RemoteAgentTransport.current_agent!(session)
-      raise ActiveRecord::RecordNotFound unless ready?(operation.workspace, agent)
+    RemoteAgentRuntime.with_session(session) do |agent|
+      raise ActiveRecord::RecordNotFound unless ready?(operation.workspace.reload, agent, session.v2_journal_id)
 
       operation.reload
       return if operation.state == "succeeded"
@@ -174,9 +174,10 @@ class RemoteWorkspaceFiles
     [ agent.id, operation.workspace_id, operation.operation_id, operation.kind, operation.spec_hash ]
   end
 
-  def self.ready?(workspace, agent)
+  def self.ready?(workspace, agent, journal_id = nil)
     placement = workspace.remote_workspace_placement
-    workspace.state == "ready" && workspace.user_id == agent.user_id && placement&.remote_agent_id == agent.id && placement.executor == "native" && placement.state == "ready"
+    workspace.state == "ready" && workspace.user_id == agent.user_id && placement&.remote_agent_id == agent.id && placement.executor == "native" &&
+      placement.state == "ready" && (!journal_id || placement.journal_id == journal_id)
   end
 
   def self.encryptor

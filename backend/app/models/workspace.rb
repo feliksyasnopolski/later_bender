@@ -7,8 +7,6 @@ class Workspace < ApplicationRecord
 
   encrypts :credential_snapshot
 
-  scope :legacy, -> { where(remote_protocol_version: 1) }
-
   before_validation :assign_public_identity, on: :create
 
   STATES = %w[starting ready stopping failed].freeze

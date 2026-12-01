@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_01_120000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_01_130000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -295,7 +295,6 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_120000) do
     t.jsonb "supported_executors", default: [], null: false
     t.datetime "updated_at", null: false
     t.bigint "user_id", null: false
-    t.boolean "execution_reporting_v2", default: false, null: false
     t.uuid "update_fence"
     t.jsonb "update_observation"
     t.index ["user_id", "public_number"], name: "index_remote_agents_on_user_id_and_public_number", unique: true
@@ -347,6 +346,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_120000) do
     t.datetime "updated_at", null: false
     t.bigint "workspace_id", null: false
     t.uuid "reporting_key"
+    t.uuid "journal_id"
     t.index ["operation_id"], name: "index_remote_workspace_placements_on_operation_id", unique: true
     t.index ["remote_agent_id", "state"], name: "index_remote_workspace_placements_on_remote_agent_id_and_state"
     t.index ["remote_agent_id"], name: "index_remote_workspace_placements_on_remote_agent_id"
@@ -508,8 +508,6 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_120000) do
     t.string "terminating_signal"
     t.datetime "updated_at", null: false
     t.bigint "workspace_id", null: false
-    t.datetime "remote_start_accepted_at"
-    t.datetime "remote_next_poll_at"
     t.datetime "v2_admit_before"
     t.datetime "v2_offered_at"
     t.uuid "v2_journal_id"
@@ -545,7 +543,6 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_120000) do
     t.datetime "updated_at", null: false
     t.bigint "user_id", null: false
     t.string "workspace_root", default: "/workspace", null: false
-    t.integer "remote_protocol_version", default: 1, null: false
     t.index ["legacy_ref"], name: "index_workspaces_on_legacy_ref"
     t.index ["user_id", "public_number"], name: "index_workspaces_on_user_id_and_public_number", unique: true
     t.index ["user_id", "ref"], name: "index_workspaces_on_user_id_and_ref", unique: true

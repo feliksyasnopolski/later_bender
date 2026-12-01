@@ -59,14 +59,10 @@ RSpec.describe "Remote Agent contract", type: :request do
     post "/api/remote-agent/authenticate", params: { agent: agent.ref, challenge_id: replacement.fetch("challenge_id"), nonce: replacement.fetch("nonce"), signature: Base64.strict_encode64(key.sign(replacement.fetch("signed_bytes"))) }.to_json, headers: json_headers
     expect(response).to have_http_status(:ok)
     replacement_token = json_body.fetch("session_token")
-    post "/api/remote-agent/heartbeat", params: advertisement.to_json, headers: json_headers(session_token)
-    expect(response).to have_http_status(:unauthorized)
-    post "/api/remote-agent/heartbeat", params: advertisement.to_json, headers: json_headers(replacement_token)
-    expect(response).to have_http_status(:ok)
-
-    post "/api/remote-agent/heartbeat", params: advertisement.merge("name" => "Felix Mac Updated").to_json, headers: json_headers(session_token)
-    expect(response).to have_http_status(:unauthorized)
-    expect(agent.reload.capabilities).to eq("process_control" => "process_group")
+    expect(RemoteAgentSession.authenticate(session_token)).to be_nil
+    expect(agent.online?).to be(false)
+    attach_session(replacement_token)
+    expect(agent.reload.capabilities).to include("process_control" => "process_group", "https_workspace_files" => true, "pty" => true)
 
     get "/api/workspaces/targets", headers: json_headers(@raw_token)
     remote = json_body.fetch("targets").find { |target| target["ref"] == agent.ref }
@@ -75,8 +71,8 @@ RSpec.describe "Remote Agent contract", type: :request do
 
     post "/api/remote-agents/#{agent.ref}/revoke", headers: json_headers(@raw_token)
     expect(response).to have_http_status(:ok)
-    post "/api/remote-agent/heartbeat", params: advertisement.to_json, headers: json_headers(session_token)
-    expect(response).to have_http_status(:unauthorized)
+    expect(RemoteAgentSession.authenticate(session_token)).to be_nil
+    expect(RemoteAgentSession.authenticate(replacement_token)).to be_nil
     get "/api/workspaces/targets", headers: json_headers(@raw_token)
     expect(json_body.fetch("targets").map { |target| target["ref"] }).not_to include(agent.ref)
   end
@@ -116,7 +112,7 @@ RSpec.describe "Remote Agent contract", type: :request do
 
     post "/api/remote-agent/challenge", params: { agent: agent.ref }.to_json, headers: json_headers
 
-    expect(response).to have_http_status(:unauthorized)
+    expect(response).to have_http_status(:unprocessable_content)
 
     post "/api/remote-agent/challenge", params: { agent: agent.ref, public_key: agent.public_key }.to_json, headers: json_headers
     expect(response).to have_http_status(:ok)
@@ -195,51 +191,30 @@ RSpec.describe "Remote Agent contract", type: :request do
     expect(response).to have_http_status(:ok)
     first_session = json_body.fetch("session_token")
 
-    post "/api/remote-agent/heartbeat", params: advertisement.to_json, headers: json_headers(second_session)
-    expect(response).to have_http_status(:ok)
+    attach_session(second_session)
+    attach_session(first_session)
     expect(second_agent.reload.last_seen_at).to be_present
-    post "/api/remote-agent/heartbeat", params: advertisement.to_json, headers: json_headers(first_session)
-    expect(response).to have_http_status(:ok)
     expect(first_agent.reload.last_seen_at).to be_present
   end
 
-  it "keeps legacy challenge requests working only when the ref is unambiguous" do
-    agent = enroll_agent
-    post "/api/remote-agent/challenge", params: { agent: agent.ref }.to_json, headers: json_headers
-    expect(response).to have_http_status(:ok)
-
-    _other_api_token, other_raw = ApiToken.issue!(user: other_user, name: "other remote agent")
-    post "/api/remote-agents/enrollment-tokens", headers: json_headers(other_raw)
-    post "/api/remote-agent/enroll", params: advertisement.merge("enrollment_token" => json_body.fetch("token"), "public_key" => Base64.strict_encode64(Ed25519::SigningKey.generate.verify_key.to_bytes)).to_json, headers: json_headers
-    expect(response).to have_http_status(:created)
-    post "/api/remote-agent/challenge", params: { agent: agent.ref }.to_json, headers: json_headers
-    expect(response).to have_http_status(:unauthorized)
-  end
-
-  it "allocates the canonical Workspace before exposing an idempotent prepare operation" do
+  it "keeps one journal-scoped preparation path and commits idempotent results" do
     stub_const("Api::WorkspacesController::REMOTE_OPERATION_OBSERVATION_WINDOW_SECONDS", 0)
     agent = enroll_agent
-    session_token = authenticate_agent(agent)
+    session = authenticate_agent(agent)
 
     post "/api/workspaces", params: { target: agent.ref, executor: "native", label: "remote test" }.to_json, headers: json_headers(@raw_token)
     expect(response).to have_http_status(:created)
     workspace = Workspace.find_by!(ref: json_body.fetch("ref"))
     placement = workspace.remote_workspace_placement
-    expect(placement).to be_present
     expect(workspace.state).to eq("starting")
 
-    get "/api/remote-agent/operations", headers: json_headers(session_token)
-    operation = json_body.fetch("operations").sole
-    expect(operation).to include("workspace" => workspace.ref, "operation_id" => placement.operation_id, "executor" => "native")
-
-    post "/api/remote-agent/operations/#{placement.operation_id}/result", params: operation.merge("status" => "prepared", "provider_workspace_ref" => "local-#{workspace.ref}").to_json, headers: json_headers(session_token)
-    expect(response).to have_http_status(:ok)
+    operation = RemoteAgentWorkspaceOperations.offer(session, skip: [])
+    expect(operation).to include("workspace" => workspace.ref, "operation_id" => placement.operation_id, "type" => "prepare_workspace")
+    result = operation.slice("generation", "workspace", "placement_id", "operation_id", "spec_hash").merge("type" => "workspace_operation_result", "kind" => "prepare_workspace", "status" => "prepared")
+    expect { RemoteAgentWorkspaceOperations.result(session, result.merge("spec_hash" => "wrong")) }.to raise_error(RemoteAgentRuntime::Invalid)
+    2.times { expect(RemoteAgentWorkspaceOperations.result(session, result)).to include("type" => "workspace_operation_ack") }
     expect(workspace.reload.state).to eq("ready")
-    expect(workspace.remote_workspace_placement.reload.state).to eq("ready")
-
-    post "/api/remote-agent/operations/#{placement.operation_id}/result", params: operation.merge("status" => "prepared").to_json, headers: json_headers(session_token)
-    expect(response).to have_http_status(:ok)
-    expect(workspace.reload.remote_workspace_placement.state).to eq("ready")
+    expect(workspace.workspace_events.where(kind: "workspace_prepared").count).to eq(1)
 
     get "/api/workspaces/#{workspace.ref}", headers: json_headers(@raw_token)
     expect(json_body).to include("target" => agent.ref, "executor" => "native", "availability" => "online")
@@ -248,37 +223,17 @@ RSpec.describe "Remote Agent contract", type: :request do
   it "projects provisioning failures with a structured transcript event" do
     stub_const("Api::WorkspacesController::REMOTE_OPERATION_OBSERVATION_WINDOW_SECONDS", 0)
     agent = enroll_agent
-    session_token = authenticate_agent(agent)
+    session = authenticate_agent(agent)
     post "/api/workspaces", params: { target: agent.ref, executor: "native" }.to_json, headers: json_headers(@raw_token)
     workspace = Workspace.find_by!(ref: json_body.fetch("ref"))
-    placement = workspace.remote_workspace_placement
-    failure = { operation_id: placement.operation_id, workspace: workspace.ref, spec_hash: placement.spec_hash, status: "failed", code: "workspace_prepare_failed", stage: "prepare", message: "Workspace already prepared with incompatible spec" }
-    post "/api/remote-agent/operations/#{placement.operation_id}/result", params: failure.to_json, headers: json_headers(session_token)
+    frame = RemoteAgentWorkspaceOperations.offer(session, skip: [])
+    RemoteAgentWorkspaceOperations.result(session, frame.slice("generation", "workspace", "placement_id", "operation_id", "spec_hash").merge("type" => "workspace_operation_result", "kind" => "prepare_workspace", "status" => "failed"))
 
     expect(workspace.reload.state).to eq("failed")
-    expect(placement.reload.failure_projection).to include("code" => "workspace_prepare_failed", "stage" => "prepare", "message" => "Workspace already prepared with incompatible spec")
     get "/api/workspaces/#{workspace.ref}", headers: json_headers(@raw_token)
     expect(json_body.dig("failure", "code")).to eq("workspace_prepare_failed")
     post "/api/workspaces/#{workspace.ref}/transcript", params: {}.to_json, headers: json_headers(@raw_token)
-    expect(json_body.fetch("events").last).to include("kind" => "workspace_failed", "code" => "workspace_prepare_failed", "stage" => "prepare", "message" => "Workspace already prepared with incompatible spec")
-  end
-
-  it "exposes a structured reason when native execution cannot start" do
-    stub_const("Api::WorkspacesController::REMOTE_OPERATION_OBSERVATION_WINDOW_SECONDS", 0)
-    agent = enroll_agent
-    session_token = authenticate_agent(agent)
-    post "/api/workspaces", params: { target: agent.ref, executor: "native" }.to_json, headers: json_headers(@raw_token)
-    workspace = Workspace.find_by!(ref: json_body.fetch("ref"))
-    placement = workspace.remote_workspace_placement
-    post "/api/remote-agent/operations/#{placement.operation_id}/result", params: { operation_id: placement.operation_id, workspace: workspace.ref, spec_hash: placement.spec_hash, status: "prepared" }.to_json, headers: json_headers(session_token)
-    post "/api/workspaces/#{workspace.ref}/executions", params: { argv: [ "/bin/pwd" ], cwd: "/Users/felix" }.to_json, headers: json_headers(@raw_token)
-    execution = workspace.workspace_executions.last
-    post "/api/remote-agent/operations/#{execution.remote_operation_id}/result", params: { operation_id: execution.remote_operation_id, workspace: workspace.ref, execution: execution.ref, spec_hash: execution.spec_hash, status: "failed", code: "invalid_invocation", stage: "validate_invocation", message: "cwd escapes Workspace root" }.to_json, headers: json_headers(session_token)
-
-    get "/api/workspace-executions/#{execution.ref}", headers: json_headers(@raw_token)
-    expect(json_body.dig("failure")).to include("code" => "invalid_invocation", "stage" => "validate_invocation", "message" => "cwd escapes Workspace root")
-    post "/api/workspaces/#{workspace.ref}/transcript", params: {}.to_json, headers: json_headers(@raw_token)
-    expect(json_body.fetch("events").last.dig("failure", "code")).to eq("invalid_invocation")
+    expect(json_body.fetch("events").last).to include("kind" => "workspace_failed", "code" => "workspace_prepare_failed", "stage" => "prepare")
   end
 
   it "does not fail over or create a Workspace when the selected Agent is offline" do
@@ -289,97 +244,26 @@ RSpec.describe "Remote Agent contract", type: :request do
     expect(user.workspaces).to be_empty
   end
 
-  it "allocates WSE identity before dispatch and projects native output" do
-    stub_const("Api::WorkspacesController::REMOTE_OPERATION_OBSERVATION_WINDOW_SECONDS", 0)
-    agent = enroll_agent
-    session_token = authenticate_agent(agent)
-    post "/api/workspaces", params: { target: agent.ref, executor: "native" }.to_json, headers: json_headers(@raw_token)
-    workspace = Workspace.find_by!(ref: json_body.fetch("ref"))
-    placement = workspace.remote_workspace_placement
-    post "/api/remote-agent/operations/#{placement.operation_id}/result", params: { operation_id: placement.operation_id, workspace: workspace.ref, spec_hash: placement.spec_hash, status: "prepared", provider_workspace_ref: workspace.ref }.to_json, headers: json_headers(session_token)
-
-    post "/api/workspaces/#{workspace.ref}/executions", params: { command: "printf remote" }.to_json, headers: json_headers(@raw_token)
-    expect(response).to have_http_status(:created)
-    execution = workspace.workspace_executions.last
-    expect(execution).to be_present
-    expect(execution.state).to eq("running")
-
-    get "/api/remote-agent/operations", headers: json_headers(session_token)
-    operation = json_body.fetch("operations").find { |item| item["type"] == "start_execution" }
-    expect(operation).to include("execution" => execution.ref, "operation_id" => execution.remote_operation_id)
-    result = operation.merge("status" => "running", "execution" => execution.ref, "stdout_base64" => Base64.strict_encode64("remote"), "stderr_base64" => "")
-    post "/api/remote-agent/operations/#{execution.remote_operation_id}/result", params: result.to_json, headers: json_headers(session_token)
-    expect(response).to have_http_status(:ok)
-    expect(execution.reload.remote_start_accepted_at).to be_present
-
-    expect(WorkspaceRunnerClient).not_to receive(:new)
-    get "/api/workspaces/#{workspace.ref}/executions/#{execution.ref}", headers: json_headers(@raw_token)
-    expect(response).to have_http_status(:ok)
-    expect(json_body).to include("state" => "running", "stdout" => include("data" => "remote", "inline_complete" => false))
-    get "/api/workspace-executions/#{execution.ref}", headers: json_headers(@raw_token)
-    expect(response).to have_http_status(:ok)
-    expect(json_body).to include("state" => "running", "stdout" => include("data" => "remote", "inline_complete" => false))
-    post "/api/workspaces/#{workspace.ref}/transcript", params: {}.to_json, headers: json_headers(@raw_token)
-    expect(response).to have_http_status(:ok)
-    expect(json_body.fetch("events")).to include(include("execution" => execution.ref, "state" => "running"))
-
-    post "/api/remote-agent/heartbeat", params: advertisement.merge("capabilities" => advertisement.fetch("capabilities").merge("execution_status_poll" => true)).to_json, headers: json_headers(session_token)
-    expect(response).to have_http_status(:ok)
-    get "/api/remote-agent/operations", headers: json_headers(session_token)
-    accepted_operation = json_body.fetch("operations").find { |item| item["operation_id"] == execution.remote_operation_id }
-    expect(accepted_operation).to include("type" => "poll_execution", "execution" => execution.ref)
-    get "/api/remote-agent/operations", headers: json_headers(session_token)
-    expect(json_body.fetch("operations")).not_to include(include("operation_id" => execution.remote_operation_id))
-
-    post "/api/remote-agent/operations/#{execution.remote_operation_id}/result", params: result.merge("status" => "exited", "exit_code" => 0).to_json, headers: json_headers(session_token)
-    expect(response).to have_http_status(:ok)
-    get "/api/workspace-executions/#{execution.ref}", headers: json_headers(@raw_token)
-    expect(json_body).to include("state" => "exited", "exit_code" => 0)
-    post "/api/workspace-executions/#{execution.ref}/output", params: { stream: "stdout", format: "text" }.to_json, headers: json_headers(@raw_token)
-    expect(json_body).to include("data" => "remote", "stream_complete" => true)
-    post "/api/remote-agent/operations/#{execution.remote_operation_id}/result", params: result.to_json, headers: json_headers(session_token)
-    expect(response).to have_http_status(:ok)
-    get "/api/workspace-executions/#{execution.ref}", headers: json_headers(@raw_token)
-    expect(json_body).to include("state" => "exited", "exit_code" => 0)
-    post "/api/workspace-executions/#{execution.ref}/output", params: { stream: "stdout", format: "text" }.to_json, headers: json_headers(@raw_token)
-    expect(json_body).to include("data" => "remote", "stream_complete" => true)
-  end
-
-  it "repeats start for legacy agents and enables polling only after heartbeat advertises support" do
-    stub_const("Api::WorkspacesController::REMOTE_OPERATION_OBSERVATION_WINDOW_SECONDS", 0)
-    agent = enroll_agent
-    session_token = authenticate_agent(agent)
-    post "/api/workspaces", params: { target: agent.ref, executor: "native" }.to_json, headers: json_headers(@raw_token)
-    workspace = Workspace.find_by!(ref: json_body.fetch("ref"))
-    placement = workspace.remote_workspace_placement
-    post "/api/remote-agent/operations/#{placement.operation_id}/result", params: { operation_id: placement.operation_id, workspace: workspace.ref, spec_hash: placement.spec_hash, status: "prepared" }.to_json, headers: json_headers(session_token)
-    post "/api/workspaces/#{workspace.ref}/executions", params: { command: "sleep 1" }.to_json, headers: json_headers(@raw_token)
-    execution = workspace.workspace_executions.last
-
-    get "/api/remote-agent/operations", headers: json_headers(session_token)
-    operation = json_body.fetch("operations").find { |item| item["operation_id"] == execution.remote_operation_id }
-    post "/api/remote-agent/operations/#{execution.remote_operation_id}/result", params: operation.merge("status" => "running").to_json, headers: json_headers(session_token)
-    get "/api/remote-agent/operations", headers: json_headers(session_token)
-    expect(json_body.fetch("operations").find { |item| item["operation_id"] == execution.remote_operation_id }).to include("type" => "start_execution")
-
-    post "/api/remote-agent/heartbeat", params: advertisement.merge("capabilities" => advertisement.fetch("capabilities").merge("execution_status_poll" => true)).to_json, headers: json_headers(session_token)
-    expect(response).to have_http_status(:ok)
-    get "/api/remote-agent/operations", headers: json_headers(session_token)
-    expect(json_body.fetch("operations").find { |item| item["operation_id"] == execution.remote_operation_id }).to include("type" => "poll_execution")
+  it "does not route retired REST dispatch or the alternate stream" do
+    get "/api/remote-agent/operations"
+    expect(response).to have_http_status(:not_found)
+    get "/api/remote-agent/v2/stream"
+    expect(response).to have_http_status(:not_found)
+    get "/api/remote-agent/stream", headers: { "Sec-WebSocket-Protocol" => "later-bender-agent-v1" }
+    expect(response).to have_http_status(:bad_request)
   end
 
   it "collapses remote create and execution fast paths within the bounded wait" do
     agent = enroll_agent
-    session_token = authenticate_agent(agent)
+    session = authenticate_agent(agent)
     allow_any_instance_of(Api::WorkspacesController).to receive(:remote_observation_sleep) do
       workspace = Workspace.last
       if workspace.state == "starting"
-        workspace.remote_workspace_placement.update!(state: "ready", prepared_at: Time.current)
-        workspace.update!(state: "ready")
-      elsif workspace.remote_workspace_placement&.operation_kind == "destroy"
-        workspace.destroy!
-      elsif (execution = workspace.workspace_executions.last)&.state == "running"
-        execution.update!(state: "exited", finished_at: Time.current, exit_code: 0, stdout_data: "remote fast")
+        frame = RemoteAgentWorkspaceOperations.offer(session, skip: [])
+        RemoteAgentWorkspaceOperations.result(session, frame.slice("generation", "workspace", "placement_id", "operation_id", "spec_hash").merge("type" => "workspace_operation_result", "kind" => "prepare_workspace", "status" => "prepared"))
+      elsif (execution = workspace.workspace_executions.last)&.state == "queued"
+        execution.update!(state: "exited", started_at: Time.current, finished_at: Time.current, exit_code: 0, stdout_data: "remote fast",
+          v2_output_receipts: %w[stdout stderr].index_with { { "status" => "complete" } })
       end
     end
 
@@ -392,24 +276,18 @@ RSpec.describe "Remote Agent contract", type: :request do
     expect(response).to have_http_status(:created)
     expect(json_body).to include("state" => "exited", "exit_code" => 0)
     expect(json_body.dig("stdout", "data")).to eq("remote fast")
-    expect(session_token).to be_present
-
-    ActiveRecord::Base.cache do
-      delete "/api/workspaces/#{workspace.ref}", headers: json_headers(@raw_token)
-    end
-    expect(response).to have_http_status(:ok)
-    expect(json_body).to include("ref" => workspace.ref, "destroyed" => true)
   end
 
   it "keeps remote create and destroy asynchronous when the bounded wait expires" do
     stub_const("Api::WorkspacesController::REMOTE_OPERATION_OBSERVATION_WINDOW_SECONDS", 0)
     agent = enroll_agent
-    authenticate_agent(agent)
+    session = authenticate_agent(agent)
 
     post "/api/workspaces", params: { target: agent.ref, executor: "native" }.to_json, headers: json_headers(@raw_token)
     expect(json_body).to include("state" => "starting")
     workspace = Workspace.find_by!(ref: json_body.fetch("ref"))
 
+    RemoteAgentWorkspaceOperations.offer(session, skip: [])
     delete "/api/workspaces/#{workspace.ref}", headers: json_headers(@raw_token)
     expect(response).to have_http_status(:accepted)
     expect(json_body).to include("ref" => workspace.ref, "destroyed" => false, "state" => "stopping")
@@ -428,6 +306,12 @@ RSpec.describe "Remote Agent contract", type: :request do
     post "/api/remote-agent/challenge", params: { agent: agent.ref, public_key: agent.public_key }.to_json, headers: json_headers
     challenge = json_body
     post "/api/remote-agent/authenticate", params: { agent: agent.ref, challenge_id: challenge.fetch("challenge_id"), nonce: challenge.fetch("nonce"), signature: Base64.strict_encode64(key.sign(challenge.fetch("signed_bytes"))) }.to_json, headers: json_headers
-    json_body.fetch("session_token")
+    attach_session(json_body.fetch("session_token"))
+  end
+
+  def attach_session(token)
+    session = RemoteAgentSession.authenticate(token)
+    RemoteAgentRuntime.attach!(session, journal_id: SecureRandom.uuid)
+    session
   end
 end

@@ -7,6 +7,7 @@ const opaqueRef = z.string().min(1);
 const cursor = z.string().nullable();
 const workspaceState = z.enum(["starting", "ready", "stopping", "failed"]);
 const executionState = z.enum([
+  "queued",
   "running",
   "exited",
   "timed_out",
@@ -143,7 +144,7 @@ const execution = z.object({
   cwd: z.string(),
   env: z.record(z.string(), z.string()),
   secret_env_names: z.array(z.string()),
-  started_at: timestamp,
+  started_at: timestamp.nullable(),
   finished_at: timestamp.nullable(),
   exit_code: z.number().int().nullable(),
   terminating_signal: z.string().nullable(),
@@ -257,6 +258,16 @@ const transcriptEvent = z.discriminatedUnion("kind", [
     message: z.string().max(500),
   }),
   z.object({
+    kind: z.enum([
+      "workspace_destroy_requested",
+      "workspace_cleanup_confirmed",
+    ]),
+    sequence: z.number().int().positive(),
+    occurred_at: timestamp,
+    workspace: opaqueRef,
+    operation_id: opaqueRef,
+  }),
+  z.object({
     kind: z.literal("file_imported"),
     sequence: z.number().int().positive(),
     occurred_at: timestamp,
@@ -275,7 +286,7 @@ const transcriptEvent = z.discriminatedUnion("kind", [
     invocation: transcriptInvocation,
     cwd: z.string(),
     secret_env_names: z.array(z.string()),
-    started_at: timestamp,
+    started_at: timestamp.nullable(),
     finished_at: timestamp.nullable(),
     requested_timeout_seconds: z.number().positive().nullable(),
     state: executionState,
@@ -353,16 +364,19 @@ const runtime = (api: LaterBenderApi | undefined, name: string) =>
 const DEFAULT_EXECUTION_WAIT_SECONDS = 8;
 const EXECUTION_POLL_INTERVAL_MS = 400;
 
+const executionPending = (state: string) =>
+  state === "queued" || state === "running";
+
 async function waitForExecution(
   api: LaterBenderApi,
   initial: any,
   seconds: number,
 ) {
-  if (!initial?.ref || initial.state !== "running" || seconds <= 0)
+  if (!initial?.ref || !executionPending(initial.state) || seconds <= 0)
     return initial;
   const deadline = Date.now() + seconds * 1000;
   let latest = initial;
-  while (latest.state === "running" && Date.now() < deadline) {
+  while (executionPending(latest.state) && Date.now() < deadline) {
     await new Promise((resolve) =>
       setTimeout(
         resolve,
@@ -373,7 +387,7 @@ async function waitForExecution(
       const fetched: any = await api.getWorkspaceExecutionByRef(initial.ref);
       latest = fetched?.execution || fetched || latest;
     } catch {
-      // Execution has started: preserve its last known identity/state if observation fails.
+      // Preserve the last known identity and state if observation fails.
       break;
     }
   }
@@ -540,7 +554,7 @@ async function workspaceOperation(
         if (
           (input.pty || input.interactive) &&
           started?.ref &&
-          started.state === "running"
+          executionPending(started.state)
         ) {
           if (!contextId)
             throw new ApiError(
@@ -549,7 +563,7 @@ async function workspaceOperation(
               "A selected work context is required to track the foreground execution.",
             );
           await api.selectForegroundExecution(started.ref, contextId);
-        } else if (started?.state === "running") {
+        } else if (started && executionPending(started.state)) {
           started = await waitForExecution(
             api,
             started,

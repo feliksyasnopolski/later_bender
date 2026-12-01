@@ -62,8 +62,8 @@ func TestRailsV2SupervisesParallelExecutionsAcrossReconnect(t *testing.T) {
 	agent, _, exited := pilot.startAgent(t, "supervision-agent")
 	first := receiveFixtureEvent(t, ctx, ready)
 	refs := fixtureEval(t, pilot.fixture, `
-placement = RemoteAgentV2.provision!(RemoteAgent.find_by!(ref: "RA-1"))
-submit = ->(script, seconds) { RemoteAgentV2.submit!(placement, argv: ["/bin/sh", "-c", script], timeout_seconds: seconds).ref }
+placement = prepare_fixture_workspace(RemoteAgent.find_by!(ref: "RA-1"))
+submit = ->(script, seconds) { RemoteAgentRuntime.submit!(placement, argv: ["/bin/sh", "-c", script], timeout_seconds: seconds).ref }
 puts JSON.generate(placement: placement.reporting_key,
   cancel: submit.call("trap '' TERM; printf cancel-live; for i in $(seq 1 400); do sleep 0.05; done", 25),
   peer: submit.call("printf peer-live; for i in $(seq 1 400); do if [ -f release ]; then printf '%s' -done; exit 7; fi; sleep 0.05; done", 25),
@@ -86,7 +86,7 @@ puts JSON.generate(placement: placement.reporting_key,
 			t.Fatalf("%s did not produce live output while its peer was running: %+v", ref, entry.Reports)
 		}
 	}
-	fixtureEval(t, pilot.fixture, `RemoteAgentV2.cancel!(WorkspaceExecution.find_by!(sequence: 3)); puts "{}"`)
+	fixtureEval(t, pilot.fixture, `RemoteAgentRuntime.cancel!(WorkspaceExecution.find_by!(sequence: 3)); puts "{}"`)
 	if stop := receiveFixtureEvent(t, ctx, cancelDelivery); stop.ExecutionID != refs["never"] || stop.ReceiptID != grant.ReceiptID {
 		t.Fatalf("stop was not bound to the committed claim: %+v", stop)
 	}
@@ -98,7 +98,7 @@ puts JSON.generate(placement: placement.reporting_key,
 	if _, err := os.Stat(filepath.Join(workspace, "never-spawn")); !os.IsNotExist(err) {
 		t.Fatalf("cancelled command left a spawn marker: %v", err)
 	}
-	fixtureEval(t, pilot.fixture, `RemoteAgentV2.cancel!(WorkspaceExecution.find_by!(sequence: 1)); puts "{}"`)
+	fixtureEval(t, pilot.fixture, `RemoteAgentRuntime.cancel!(WorkspaceExecution.find_by!(sequence: 1)); puts "{}"`)
 	lost := receiveFixtureEvent(t, ctx, cancelDelivery)
 	second := receiveFixtureEvent(t, ctx, ready)
 	replayed := receiveFixtureEvent(t, ctx, cancelDelivery)
@@ -111,7 +111,7 @@ puts JSON.generate(placement: placement.reporting_key,
 	}
 	timeout := fixtureEval(t, pilot.fixture, `
 placement = RemoteWorkspacePlacement.sole
-execution = RemoteAgentV2.submit!(placement, timeout_seconds: 0.75,
+execution = RemoteAgentRuntime.submit!(placement, timeout_seconds: 0.75,
   argv: ["/bin/sh", "-c", "trap 'printf term >&2; exit 42' TERM; printf timeout-live; for i in $(seq 1 400); do sleep 0.05; done"])
 puts JSON.generate(ref: execution.ref)
 `)
@@ -135,7 +135,7 @@ puts JSON.generate(ref: execution.ref)
 	}
 	data := fixtureEval(t, pilot.fixture, `
 puts JSON.generate(WorkspaceExecution.order(:sequence).to_h { |execution|
-  [execution.ref, RemoteAgentV2.projection(execution).merge(stdout: execution.stdout_data, stderr: execution.stderr_data,
+  [execution.ref, RemoteAgentRuntime.projection(execution).merge(stdout: execution.stdout_data, stderr: execution.stderr_data,
     revisions: execution.remote_execution_reports.order(:revision).pluck(:revision))]
 })
 `)

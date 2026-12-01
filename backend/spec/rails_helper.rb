@@ -74,3 +74,11 @@ end
 def json_body
   JSON.parse(response.body)
 end
+
+
+def create_remote_placement(agent, state: "pending", journal_id: nil)
+  workspace = agent.user.workspaces.create!(environment: agent.platform, architecture: agent.architecture, os_name: agent.platform, os_version: "test",
+    shell: "/bin/bash", state: state == "ready" ? "ready" : "starting", last_activity_at: Time.current)
+  workspace.create_remote_workspace_placement!(remote_agent: agent, executor: "native", state:, journal_id:, operation_id: "WSOP-#{SecureRandom.hex(16)}",
+    spec: { "environment" => agent.platform }, spec_hash: Digest::SHA256.hexdigest(agent.platform))
+end

@@ -15,7 +15,8 @@ class RemoteAgent < ApplicationRecord
   validate :supported_executors_are_known
 
   def online?
-    enabled? && revoked_at.nil? && remote_agent_sessions.where(disconnected_at: nil).where("last_heartbeat_at >= ?", HEARTBEAT_TIMEOUT.ago).exists?
+    enabled? && revoked_at.nil? && remote_agent_sessions.where(disconnected_at: nil).where.not(v2_connected_at: nil)
+      .where("last_heartbeat_at >= ?", HEARTBEAT_TIMEOUT.ago).exists?
   end
 
   def revoke!

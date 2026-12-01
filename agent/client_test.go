@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestEnrollmentAndChallengeAuthenticationUseBackendContract(t *testing.T) {
@@ -60,7 +59,7 @@ func TestEnrollmentAndChallengeAuthenticationUseBackendContract(t *testing.T) {
 	if enrollment["public_key"] != base64.StdEncoding.EncodeToString(ed25519.PrivateKey(keyBytes).Public().(ed25519.PublicKey)) {
 		t.Fatal("enrollment public key does not match persisted private key")
 	}
-	if _, err := authenticate(context.Background(), client, id); err != nil {
+	if err := authenticate(context.Background(), client, id); err != nil {
 		t.Fatal(err)
 	}
 	if client.Session != session {
@@ -77,21 +76,5 @@ func TestWebsocketURLUsesTheAuthenticatedTransportEndpoint(t *testing.T) {
 	}
 	if got := websocketURL("http://127.0.0.1:3000"); got != "ws://127.0.0.1:3000/api/remote-agent/stream" {
 		t.Fatalf("websocket URL = %q", got)
-	}
-}
-
-func TestRTTHealthRequiresTwoMateriallyDegradedSamples(t *testing.T) {
-	var health rttHealth
-	if health.observe(100 * time.Millisecond) {
-		t.Fatal("baseline sample marked degraded")
-	}
-	if health.observe(110 * time.Millisecond) {
-		t.Fatal("normal sample marked degraded")
-	}
-	if health.observe(500 * time.Millisecond) {
-		t.Fatal("one RTT spike triggered reconnect")
-	}
-	if !health.observe(500 * time.Millisecond) {
-		t.Fatal("sustained RTT degradation did not trigger reconnect")
 	}
 }

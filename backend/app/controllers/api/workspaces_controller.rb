@@ -22,7 +22,7 @@ module Api
     end
 
     def index
-      scope = current_user.workspaces.legacy.where.not(state: "stopping").order(:created_at, :id)
+      scope = current_user.workspaces.where.not(state: "stopping").order(:created_at, :id)
       scope = scope.where(state: params[:state]) if params[:state].present?
       render json: { workspaces: scope.limit(params.fetch(:limit, 100).to_i.clamp(1, 100)).map { |w| summary(w) }, next_cursor: nil }
     end
@@ -64,23 +64,11 @@ module Api
     def show = render json: full(@workspace)
 
     def destroy
-      if @workspace.remote_protocol_version == 2
-        placement = RemoteAgentV2.destroy!(@workspace.remote_workspace_placement)
+      if (placement = @workspace.remote_workspace_placement)
+        placement = RemoteAgentRuntime.destroy!(placement)
         return render json: { ref: @workspace.ref, destroyed: true } if placement.state == "destroyed"
 
         return render json: { ref: @workspace.ref, destroyed: false, state: "stopping" }, status: :accepted
-      end
-
-      if (placement = @workspace.remote_workspace_placement)
-        raise WorkspaceRunnerClient::Unavailable.new("Remote Workspace target is offline", code: "workspace_unavailable") unless placement.remote_agent.online?
-
-        workspace_ref = @workspace.ref
-        placement.replace_operation!(kind: "destroy")
-        @workspace.update!(state: "stopping")
-        @workspace.append_event!("workspace_destroy_requested", { "operation_id" => placement.operation_id })
-        return render json: { ref: workspace_ref, destroyed: true } if wait_for_remote_destruction!(workspace_ref)
-
-        return render json: { ref: workspace_ref, destroyed: false, state: "stopping" }, status: :accepted
       end
       runner.request(:delete, "/workspaces/#{@workspace.runner_handle}") if @workspace.runner_handle.present?
       @workspace.update!(state: "stopping")
@@ -147,7 +135,7 @@ module Api
     end
 
     def execution
-      execution = @workspace.workspace_executions.readable.find_by!(ref: params[:execution_ref])
+      execution = @workspace.workspace_executions.find_by!(ref: params[:execution_ref])
       refresh_execution!(execution)
       render json: execution_json(execution)
     end
@@ -161,20 +149,24 @@ module Api
       raise WorkspaceRunnerClient::Unavailable.new("Execution is not running", code: "execution_not_running") unless execution.state == "running"
       if @workspace.remote_workspace_placement.present?
         raise WorkspaceRunnerClient::Unavailable.new("Interactive input is not supported by this Remote Agent executor", code: "capability_unavailable") unless @workspace.remote_workspace_placement.executor == "native"
-        operation = @workspace.remote_workspace_operations.create!(operation_id: "WSOP-#{SecureRandom.hex(16)}", kind: "input_execution", spec: { "execution" => execution.ref, "data" => data }, spec_hash: Digest::SHA256.hexdigest(JSON.generate("execution" => execution.ref, "data" => data)))
+        operation = RemoteAgentRuntime.input!(execution, data:)
         observe_remote_operation(window: REMOTE_OPERATION_OBSERVATION_WINDOW_SECONDS) { operation.reload; %w[succeeded failed].include?(operation.state) }
-        operation.reload
-        raise WorkspaceRunnerClient::Unavailable.new(operation.error_message.presence || "Execution input failed", code: "execution_not_running") if operation.state == "failed"
-        render json: operation.result.merge("execution" => execution.ref, "bytes_written" => data.bytesize)
+        bytes = operation.reload.result["bytes_written"]
+        unless operation.state == "succeeded" || operation.result["outcome"] == "partial"
+          raise WorkspaceRunnerClient::Unavailable.new("Execution input was not confirmed", code: "execution_not_running")
+        end
+        render json: { execution: execution.ref, bytes_written: bytes }
       else
         render json: runner.request(:post, "/executions/#{execution.ref}/input", { data: })
       end
+    rescue RemoteAgentRuntime::Invalid, RemoteAgentRuntime::Unauthorized
+      render_runner_error(WorkspaceRunnerClient::Unavailable.new("Execution is not accepting input", code: "execution_not_running"))
     rescue WorkspaceRunnerClient::Unavailable => e
       render_runner_error(e)
     end
 
     def output
-      execution = @workspace.workspace_executions.readable.find_by!(ref: params[:execution_ref])
+      execution = @workspace.workspace_executions.find_by!(ref: params[:execution_ref])
       return render json: remote_output(execution, request_payload) if @workspace.remote_workspace_placement.present?
       render json: runner.request(:post, "/executions/#{execution.ref}/output", request_payload)
     rescue WorkspaceRunnerClient::Unavailable => e
@@ -254,7 +246,7 @@ module Api
     end
 
     def execution_by_ref
-      execution = find_execution_by_ref(readable: true)
+      execution = find_execution_by_ref
       @workspace = execution.workspace
       refresh_execution!(execution)
       render json: execution_json(execution)
@@ -268,7 +260,7 @@ module Api
     end
 
     def output_by_ref
-      execution = find_execution_by_ref(readable: true)
+      execution = find_execution_by_ref
       return render json: remote_output(execution, request_payload) if execution.workspace.remote_workspace_placement.present?
       render json: runner.request(:post, "/executions/#{execution.ref}/output", request_payload)
     rescue WorkspaceRunnerClient::Unavailable => e
@@ -297,33 +289,22 @@ module Api
       raise WorkspaceRunnerClient::Unavailable.new("Remote Workspace target is offline", code: "workspace_unavailable") unless placement.remote_agent.online?
       raise WorkspaceRunnerClient::Unavailable.new("Exactly one of command or argv is required", code: "invalid_invocation") unless payload.key?("command") ^ payload.key?("argv")
 
-      invocation = payload.key?("command") ? { "kind" => "shell", "command" => payload.fetch("command") } : { "kind" => "argv", "argv" => Array(payload.fetch("argv")) }
-      env = payload["env"] || {}
-      secret_env = payload["secret_env"] || {}
-      raise WorkspaceRunnerClient::Unavailable.new("Invalid secret environment", code: "invalid_invocation") unless secret_env.is_a?(Hash) && secret_env.keys.all? { |key| key.to_s.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) } && secret_env.values.all? { |value| value.is_a?(String) }
-      cwd = payload["cwd"] || "/workspace"
-      spec = { "invocation" => invocation, "cwd" => cwd, "env" => env, "secret_env_names" => secret_env.keys.map(&:to_s).sort, "stdin" => payload["stdin"], "timeout_seconds" => payload["timeout_seconds"], "pty" => payload["pty"] == true, "interactive" => payload["interactive"] == true }
-      execution = nil
-      @workspace.with_lock do
-        sequence = @workspace.workspace_executions.maximum(:sequence).to_i + 1
-        ref = "WSE-#{SecureRandom.hex(12)}"
-        operation_id = "WSOP-#{SecureRandom.hex(16)}"
-        spec_hash = Digest::SHA256.hexdigest(JSON.generate(spec))
-        execution = @workspace.workspace_executions.create!(ref:, sequence:, state: "running", invocation:, cwd:, env:, secret_env_names: secret_env.keys.map(&:to_s).sort, secret_env_snapshot: JSON.generate(secret_env), started_at: Time.current, requested_timeout_seconds: payload["timeout_seconds"], stdout_handle: "#{ref}:stdout", stderr_handle: "#{ref}:stderr", remote_operation_id: operation_id, spec_hash:, remote_spec: spec)
-        @workspace.append_event!("execution", transcript_execution_payload(execution.attributes, execution))
-      end
+      execution = RemoteAgentRuntime.submit!(placement, **payload.slice("command", "argv", "cwd", "env", "stdin", "pty", "interactive", "timeout_seconds", "secret_env").symbolize_keys)
       observe_remote_execution!(execution)
       render json: execution_json(execution), status: :created
+    rescue RemoteAgentRuntime::Invalid
+      render_runner_error(WorkspaceRunnerClient::Unavailable.new("Invalid invocation or Remote Agent execution capacity reached", code: "invalid_invocation"))
+    rescue RemoteAgentRuntime::Unauthorized
+      render_runner_error(WorkspaceRunnerClient::Unavailable.new("Remote Workspace target is offline", code: "workspace_unavailable"))
     rescue WorkspaceRunnerClient::Unavailable => e
       render_runner_error(e)
     end
 
     def cancel_remote(execution)
-      unless execution.state == "running"
-        return render json: execution_json(execution)
-      end
-      execution.update!(cancel_operation_id: "WSOP-#{SecureRandom.hex(16)}") unless execution.cancel_operation_id.present?
+      execution = RemoteAgentRuntime.cancel!(execution) if %w[queued running].include?(execution.state)
       render json: execution_json(execution)
+    rescue RemoteAgentRuntime::Invalid, RemoteAgentRuntime::Unauthorized
+      render_runner_error(WorkspaceRunnerClient::Unavailable.new("Remote execution could not be cancelled", code: "workspace_unavailable"))
     end
 
     def remote_output(execution, payload)
@@ -405,13 +386,18 @@ module Api
       placement = @workspace.remote_workspace_placement
       raise WorkspaceRunnerClient::Unavailable.new("Workspace is not ready", code: "workspace_not_ready") unless @workspace.state == "ready" && placement&.state == "ready"
       raise WorkspaceRunnerClient::Unavailable.new("Remote Workspace target is offline", code: "workspace_unavailable") unless placement.remote_agent.online?
-      unless placement.executor == "native" && placement.remote_agent.capabilities["https_workspace_files"] == true
+      unless placement.executor == "native"
         raise WorkspaceRunnerClient::Unavailable.new("Workspace target does not support HTTPS File transfers", code: "capability_unavailable")
       end
       unless spec["path"].is_a?(String) && spec["path"].bytesize.between?(1, 4096) && !spec["path"].include?("\0")
         raise WorkspaceRunnerClient::Unavailable.new("Invalid Workspace path", code: "path_invalid")
       end
-      operation = @workspace.remote_workspace_operations.create!(operation_id: "WSOP-#{SecureRandom.hex(16)}", kind:, spec_hash: Digest::SHA256.hexdigest(JSON.generate(spec)), spec:)
+      operation = placement.remote_agent.with_lock do
+        unless placement.reload.state == "ready" && @workspace.reload.state == "ready"
+          raise WorkspaceRunnerClient::Unavailable.new("Workspace is not ready", code: "workspace_not_ready")
+        end
+        @workspace.remote_workspace_operations.create!(operation_id: "WSOP-#{SecureRandom.hex(16)}", kind:, spec_hash: Digest::SHA256.hexdigest(JSON.generate(spec)), spec:)
+      end
       observe_remote_operation(window: REMOTE_OPERATION_OBSERVATION_WINDOW_SECONDS) { operation.reload; %w[succeeded failed].include?(operation.state) }
       operation.reload
       raise WorkspaceRunnerClient::Unavailable.new(operation.error_message.presence || "Remote Workspace operation failed", code: operation.result["code"] || "workspace_unavailable") if operation.state == "failed"
@@ -437,10 +423,8 @@ module Api
       raise WorkspaceRunnerClient::Unavailable.new("Workspace file import integrity acknowledgement was invalid", code: "workspace_unavailable")
     end
 
-    def find_execution_by_ref(readable: false)
-      scope = WorkspaceExecution.joins(:workspace).where(workspaces: { user_id: current_user.id })
-      scope = readable ? scope.readable : scope.merge(Workspace.legacy)
-      scope.find_by!(ref: params[:ref])
+    def find_execution_by_ref
+      WorkspaceExecution.joins(:workspace).where(workspaces: { user_id: current_user.id }).find_by!(ref: params[:ref])
     end
     def find_file(ref)
       shorthand, number = ref.to_s.split("-F", 2)
@@ -491,7 +475,7 @@ module Api
     def observe_remote_execution!(execution)
       observe_remote_operation(window: REMOTE_EXECUTION_OBSERVATION_WINDOW_SECONDS) do
         execution.reload
-        execution.state != "running"
+        !%w[queued running].include?(execution.public_state) && %i[stdout stderr].none? { |stream| execution.output_delivery(stream) == "pending" }
       end
       execution
     end
@@ -502,12 +486,6 @@ module Api
         placement&.state == "ready" || placement&.state == "failed" || workspace.state == "failed"
       end
       workspace.reload
-    end
-    def wait_for_remote_destruction!(workspace_ref)
-      observe_remote_operation do
-        workspace = Workspace.uncached { Workspace.find_by(ref: workspace_ref) }
-        workspace.nil? || workspace.remote_workspace_placement&.state == "destroyed"
-      end
     end
     def observe_remote_operation(window: REMOTE_OPERATION_OBSERVATION_WINDOW_SECONDS)
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + window
@@ -526,7 +504,6 @@ module Api
     end
     def set_workspace
       scope = current_user.workspaces
-      scope = scope.legacy unless %w[destroy execution output].include?(action_name)
       @workspace = scope.find_by_public_ref(params[:ref] || params[:workspace_ref]) || raise(ActiveRecord::RecordNotFound)
     end
 
@@ -541,11 +518,11 @@ module Api
 
     def create_remote_workspace(payload)
       agent = current_user.remote_agents.find_by(ref: payload.fetch("target"))
-      raise WorkspaceRunnerClient::Unavailable.new("Workspace target is not available: #{payload["target"]}", code: "target_not_found") unless agent&.enabled? && agent.revoked_at.nil? && !agent.execution_reporting_v2?
+      raise WorkspaceRunnerClient::Unavailable.new("Workspace target is not available: #{payload["target"]}", code: "target_not_found") unless agent&.enabled? && agent.revoked_at.nil?
       raise WorkspaceRunnerClient::Unavailable.new("Workspace target is offline", code: "workspace_unavailable") unless agent.online?
 
       executor = payload["executor"].presence || "native"
-      unless agent.supported_executors.include?(executor)
+      unless executor == "native" && agent.supported_executors.include?(executor)
         raise WorkspaceRunnerClient::Unavailable.new("Executor #{executor} is not supported by #{agent.ref}", code: "executor_unsupported")
       end
       requested_architecture = payload["architecture"].presence
@@ -564,7 +541,10 @@ module Api
         "label" => payload["label"],
         "resource_path" => payload["resource_path"]
       }
-      digest = Digest::SHA256.hexdigest(JSON.generate(spec))
+      resource_path = spec["resource_path"]
+      if resource_path && (!resource_path.is_a?(String) || resource_path.bytesize > 4096 || resource_path.include?("\0"))
+        raise WorkspaceRunnerClient::Unavailable.new("Invalid Workspace resource path", code: "invalid_invocation")
+      end
       workspace = nil
       current_user.workspaces.transaction do
         workspace = current_user.workspaces.create!(
@@ -581,7 +561,7 @@ module Api
         workspace.update!(credential_bindings: bindings, credential_snapshot: JSON.generate(credentials.values.index_by(&:ref).transform_values { |credential| { "metadata" => credential.metadata, "secret" => credential.secret } }))
         spec["credential_bindings"] = bindings
         placement = agent.with_lock do
-          raise WorkspaceRunnerClient::Unavailable.new("Workspace target is not available", code: "target_not_found") if agent.execution_reporting_v2?
+          raise WorkspaceRunnerClient::Unavailable.new("Workspace target is not available", code: "target_not_found") unless agent.enabled? && agent.revoked_at.nil?
 
           workspace.create_remote_workspace_placement!(remote_agent: agent, executor:, operation_id: "WSOP-#{SecureRandom.hex(16)}", spec_hash: Digest::SHA256.hexdigest(JSON.generate(spec)), spec:)
         end
@@ -633,7 +613,7 @@ module Api
     end
 
     def remote_agent_targets
-      current_user.remote_agents.where(enabled: true, revoked_at: nil, execution_reporting_v2: false).order(:public_number).map do |agent|
+      current_user.remote_agents.where(enabled: true, revoked_at: nil).order(:public_number).map do |agent|
         {
           ref: agent.ref,
           kind: "remote_agent",

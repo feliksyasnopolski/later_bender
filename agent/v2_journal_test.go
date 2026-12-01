@@ -14,7 +14,7 @@ import (
 )
 
 func fixtureV2Command() v2Command {
-	spec := `{"argv":["/bin/true"]}`
+	spec := `{"invocation":{"kind":"argv","argv":["/bin/true"]}}`
 	return v2Command{
 		ExecutionID: "WSE-0123456789abcdef01234567", CommandID: "WSOP-0123456789abcdef0123456789abcdef",
 		PlacementID: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa", SpecJSON: spec, SpecHash: fmt.Sprintf("%x", sha256.Sum256([]byte(spec))),
@@ -126,33 +126,6 @@ func TestV2ClaimConflictsAndMissingIdentityFailClosed(t *testing.T) {
 	if replacement, err := openV2Journal(store); err == nil {
 		replacement.lock.Close()
 		t.Fatal("replaced identity while durable claims existed")
-	}
-}
-
-func TestV2UpgradeDoesNotRetryStage3Claim(t *testing.T) {
-	store := Store{Dir: t.TempDir()}
-	journal, err := openV2Journal(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := fixtureV2Command()
-	if err := journal.save(v2Entry{Command: cmd}); err != nil {
-		t.Fatal(err)
-	}
-	journal.lock.Close()
-	if err := os.Rename(filepath.Join(journal.root, "journal-id"), filepath.Join(store.Dir, "unused-id")); err != nil {
-		t.Fatal(err)
-	}
-	upgraded, err := openV2Journal(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer upgraded.lock.Close()
-	if _, ok := upgraded.nextClaim(nil); ok {
-		t.Fatal("an ambiguous Stage 3 claim became eligible for a new grant")
-	}
-	if unknown, ok := upgraded.nextReport(); !ok || unknown.Event != "unknown" || unknown.ExecutionID != cmd.ExecutionID {
-		t.Fatalf("upgrade lost the Stage 3 claim's unknown outcome: %#v", unknown)
 	}
 }
 

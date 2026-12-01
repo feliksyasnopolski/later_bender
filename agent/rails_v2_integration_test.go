@@ -39,22 +39,18 @@ func TestRailsV2DurableReport(t *testing.T) {
 	t.Cleanup(proxy.Close)
 	state := filepath.Join(root, "agent-state")
 	runFixtureCommand(t, exec.CommandContext(ctx, binary, "enroll", "-server", proxy.URL, "-state", state, "-token", fixture.tokens.EnrollmentToken))
-	fixtureEval(t, fixture, `RemoteAgentV2.enable!(RemoteAgent.find_by!(ref: "RA-1")); puts "{}"`)
 
-	firstAgent := exec.Command(binary, "run", "-protocol", "v2", "-server", proxy.URL, "-state", state)
+	firstAgent := exec.Command(binary, "run", "-server", proxy.URL, "-state", state)
 	firstLog, exited := startControlledFixtureProcess(t, root, "agent-a", firstAgent)
 	receiveFixtureEvent(t, ctx, fault.ready)
-	submission := fixtureEval(t, fixture, `
-placement = RemoteAgentV2.provision!(RemoteAgent.find_by!(ref: "RA-1"))
-execution = RemoteAgentV2.submit!(placement, argv: ["/bin/sh", "-c", "printf 'run\n' >> runs; while [ ! -f release ]; do sleep 0.05; done; printf 'durable-output-proof'"])
-puts JSON.generate(ref: execution.ref, workspace: placement.workspace.ref, placement: placement.reporting_key, state: execution.state, started_at: execution.started_at)
-`)
-	if submission["state"] != "queued" || submission["started_at"] != nil {
-		t.Fatal("submission claimed spawn before evidence")
-	}
+	api := railsFixtureAPI{base: proxy.URL, token: fixture.tokens.APIToken, client: &http.Client{Timeout: 10 * time.Second}}
+	workspaceRef := stringValue(api.request(t, http.MethodPost, "/api/workspaces", `{"target":"RA-1","executor":"native"}`)["ref"])
+	submission := api.request(t, http.MethodPost, "/api/workspaces/"+workspaceRef+"/executions",
+		`{"argv":["/bin/sh","-c","printf 'run\n' >> runs; while [ ! -f release ]; do sleep 0.05; done; printf 'durable-output-proof'"],"timeout_seconds":30}`)
 	ref := stringValue(submission["ref"])
 	receiveFixtureEvent(t, ctx, fault.started)
-	workspace := filepath.Join(state, "v2", "workspaces", stringValue(submission["placement"]))
+	placement := fixtureEval(t, fixture, `puts JSON.generate(key: RemoteWorkspacePlacement.sole.reporting_key)`)
+	workspace := filepath.Join(state, "v2", "workspaces", stringValue(placement["key"]))
 	if err := os.WriteFile(filepath.Join(workspace, "release"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +76,7 @@ puts JSON.generate(ref: execution.ref, workspace: placement.workspace.ref, place
 	}
 	assertV2Committed(t, fixture, "pending")
 
-	startFixtureProcess(t, root, "agent-b", exec.Command(binary, "run", "-protocol", "v2", "-server", proxy.URL, "-state", state))
+	startFixtureProcess(t, root, "agent-b", exec.Command(binary, "run", "-server", proxy.URL, "-state", state))
 	replay := receiveFixtureEvent(t, ctx, fault.reports)
 	ack := receiveFixtureEvent(t, ctx, fault.replayACK)
 	if ack.ReportID != lost.ReportID || ack.Revision != lost.Revision || ack.ExecutionID != lost.ExecutionID || ack.Generation <= lost.Generation || ack.Disposition != lost.Disposition {
@@ -102,17 +98,26 @@ puts JSON.generate(ref: execution.ref, workspace: placement.workspace.ref, place
 			t.Fatalf("unexpected local evidence in %s: %v", filepath.Base(path), err)
 		}
 	}
-	api := railsFixtureAPI{base: proxy.URL, token: fixture.tokens.APIToken, client: &http.Client{Timeout: 5 * time.Second}}
-	if legacy := api.request(t, http.MethodGet, "/api/workspaces", ""); len(legacy["workspaces"].([]any)) != 0 {
-		t.Fatal("pilot workspace leaked into the legacy API")
+	if listed := api.request(t, http.MethodGet, "/api/workspaces", ""); len(listed["workspaces"].([]any)) != 1 {
+		t.Fatal("current Remote Agent Workspace was not visible through the Workspace API")
 	}
 
 	t.Logf("terminal revision 2 survived agent death and was ACKed by a second Puma in generation %d", ack.Generation)
 }
 
+const fixtureWorkspaceHelper = `
+def prepare_fixture_workspace(agent)
+  session = agent.remote_agent_sessions.find_by!(generation: agent.session_generation)
+  workspace = agent.user.workspaces.create!(state: "ready", environment: agent.platform,
+    architecture: agent.architecture, os_name: agent.platform, os_version: "test", shell: "/bin/bash", last_activity_at: Time.current)
+  workspace.create_remote_workspace_placement!(remote_agent: agent, executor: "native", state: "ready", journal_id: session.v2_journal_id,
+    operation_id: "WSOP-#{SecureRandom.hex(16)}", spec: { "environment" => agent.platform }, spec_hash: Digest::SHA256.hexdigest(agent.platform))
+end
+`
+
 func fixtureEval(t *testing.T, fixture railsWSSFixture, code string) map[string]any {
 	t.Helper()
-	output, err := fixture.command("bundle", "exec", "rails", "runner", code).CombinedOutput()
+	output, err := fixture.command("bundle", "exec", "rails", "runner", fixtureWorkspaceHelper+code).CombinedOutput()
 	if err != nil {
 		t.Fatalf("Rails fixture: %v\n%s", err, output)
 	}
@@ -127,8 +132,8 @@ func assertV2Committed(t *testing.T, fixture railsWSSFixture, deliveries ...stri
 	t.Helper()
 	data := fixtureEval(t, fixture, `
 execution = WorkspaceExecution.sole
-events = execution.workspace.workspace_events.order(:sequence).map { |event| event.payload.fetch("state") }
-puts JSON.generate(projection: RemoteAgentV2.projection(execution), revisions: execution.remote_execution_reports.order(:revision).pluck(:revision), events:)
+events = execution.workspace.workspace_events.where(kind: "execution").order(:sequence).map { |event| event.payload.fetch("state") }
+puts JSON.generate(projection: RemoteAgentRuntime.projection(execution), revisions: execution.remote_execution_reports.order(:revision).pluck(:revision), events:)
 `)
 	view := mapValue(data["projection"])
 	if view["state"] != "exited" || view["exit_code"] != float64(0) || view["started_at"] == nil || view["finished_at"] == nil || !slices.Contains(deliveries, stringValue(view["output_delivery"])) {
@@ -175,7 +180,7 @@ func v2FixtureProxy(first, second *http.Transport, bridge func(client, upstream 
 	forward.Transport = first
 	var connections atomic.Int32
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != v2Path {
+		if r.URL.Path != agentStreamPath {
 			forward.ServeHTTP(w, r)
 			return
 		}
@@ -185,7 +190,7 @@ func v2FixtureProxy(first, second *http.Transport, bridge func(client, upstream 
 			server = second
 		}
 		dialer := websocket.Dialer{NetDialContext: server.DialContext, HandshakeTimeout: 5 * time.Second, Subprotocols: websocket.Subprotocols(r)}
-		upstream, response, err := dialer.DialContext(r.Context(), "ws://localhost"+v2Path, http.Header{
+		upstream, response, err := dialer.DialContext(r.Context(), "ws://localhost"+agentStreamPath, http.Header{
 			"Authorization": r.Header.Values("Authorization"), "X-Remote-Agent-Journal-Id": r.Header.Values("X-Remote-Agent-Journal-Id"),
 		})
 		if err != nil {
