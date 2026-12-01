@@ -1775,7 +1775,7 @@ func defaultState() string {
 }
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: later-bender-agent enroll|run|version [flags]")
+		log.Fatal("usage: later-bender-agent enroll|run|version|stage-update [flags]")
 	}
 	if os.Args[1] == "version" {
 		printVersion(os.Stdout)
@@ -1783,6 +1783,12 @@ func main() {
 	}
 	ctx := context.Background()
 	cmd := os.Args[1]
+	if cmd == "stage-update" {
+		if err := stageUpdateCommand(ctx, os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	server := fs.String("server", "http://127.0.0.1:3000", "Later Bender API URL")
 	state := fs.String("state", defaultState(), "Agent state directory")

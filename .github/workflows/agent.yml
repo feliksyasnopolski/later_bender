@@ -61,10 +61,19 @@ jobs:
           CGO_ENABLED: '0'
           RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'dev' }}
           RELEASE_COMMIT: ${{ github.sha }}
+          AGENT_UPDATE_PUBLIC_KEYS: ${{ vars.AGENT_UPDATE_PUBLIC_KEYS }}
         run: |
           mkdir -p dist
           output="later-bender-agent-${GOOS}-${GOARCH}${{ matrix.ext }}"
-          go build -trimpath -ldflags "-s -w -X main.Version=${RELEASE_VERSION} -X main.Commit=${RELEASE_COMMIT}" -o "dist/${output}" .
+          if [[ "$RELEASE_VERSION" != dev && -z "$AGENT_UPDATE_PUBLIC_KEYS" ]]; then
+            echo "Provision AGENT_UPDATE_PUBLIC_KEYS before building a release" >&2
+            exit 1
+          fi
+          if [[ -n "$AGENT_UPDATE_PUBLIC_KEYS" && ! "$AGENT_UPDATE_PUBLIC_KEYS" =~ ^([A-Za-z0-9+/]{43}=,)*[A-Za-z0-9+/]{43}=$ ]]; then
+            echo "AGENT_UPDATE_PUBLIC_KEYS must contain comma-separated base64 Ed25519 public keys" >&2
+            exit 1
+          fi
+          go build -trimpath -ldflags "-s -w -X main.Version=${RELEASE_VERSION} -X main.Commit=${RELEASE_COMMIT} -X main.UpdatePublicKeys=${AGENT_UPDATE_PUBLIC_KEYS}" -o "dist/${output}" .
           if [ "$GOOS" = windows ]; then
             file "dist/${output}" | grep -q 'PE32+'
           fi
@@ -96,8 +105,10 @@ jobs:
           REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os
+          import hashlib, json, os, re
           from pathlib import Path
+          if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", os.environ["RELEASE_TAG"]):
+              raise SystemExit("expected a stable vMAJOR.MINOR.PATCH tag")
           root = Path("release-assets")
           files = []
           for path in sorted(root.glob("later-bender-agent-*")):
@@ -120,11 +131,11 @@ jobs:
           Path("release-assets/manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
           Path("release-assets/checksums.txt").write_text("".join(f"{item['sha256']}  {item['name']}\n" for item in files))
           PY
-      - name: Publish immutable GitHub Release
+      - name: Draft GitHub Release for offline signing
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           gh release create "$RELEASE_TAG" release-assets/later-bender-agent-* release-assets/manifest.json release-assets/checksums.txt \
-            --verify-tag --title "Later Bender Remote Agent $RELEASE_TAG" \
-            --notes "First public Remote Agent release. Download the platform binary directly from this versioned release; verify it with manifest.json or checksums.txt."
+            --draft --verify-tag --title "Later Bender Remote Agent $RELEASE_TAG" \
+            --notes "Download the platform binary from this versioned release. This draft must be signed offline before publication; see agent/README.md."
