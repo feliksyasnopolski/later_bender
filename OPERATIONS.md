@@ -198,6 +198,40 @@ and must set `VITE_API_BASE_URL` to the public Rails API origin. Use the
 authorized Cloudflare Pages project/deployment mechanism; do not add hosting
 credentials to this repository.
 
+## Remote Agent release staging
+
+Run the release tasks in the Rails environment as an operator. There is one
+active target for the entire fleet. Use the public, versioned `manifest.json`
+URL from the signed GitHub release, without a query string or credentials.
+
+```sh
+MANIFEST_URL='https://github.com/<owner>/<repo>/releases/download/vX.Y.Z/manifest.json' bundle exec rake remote_agents:release:publish
+bundle exec rake remote_agents:release:status
+bundle exec rake remote_agents:release:withdraw
+```
+
+Agents with an updater-capable stable build and embedded release keys receive
+the target on their existing authenticated WSS connection, on either protocol.
+Agents already at or above the target are skipped unless already fenced. Older
+binaries that do not speak update control need a one-time bootstrap onto a
+capable release; they continue normal dispatch until then.
+
+Rails fences an eligible agent before asking it to stage or observe its work.
+The fence survives reconnects, agent restarts, and failed downloads. Agents
+report their local work observation and staging outcome repeatedly; compare the
+observation generation with the current session generation. `idle` means no
+tracked local work was observed. Drain remains `pending`: an already issued v1
+operation can lack a durable result, and a restarted v1 agent cannot rule out
+an orphan from saved start metadata. An operation issued before the fence may
+still be in transit or finish after the fence. Rails accepts late results and
+can poll previously acknowledged v1 starts for output without replaying starts
+or file/placement commands. No binary is installed or restarted by this flow.
+
+Withdraw explicitly to reopen admission or change the selected release.
+Work that is still dispatchable can resume after withdrawal.
+Withdrawal does not delete already staged bytes or cancel an in-progress
+download; the agent still enforces the installed/staged version floor.
+
 ## Live MCP acceptance
 
 Health checks do not prove authenticated MCP behavior. After MCP schema,

@@ -134,6 +134,45 @@ func TestStageUpdateRejectsInvalidRelease(t *testing.T) {
 	}
 }
 
+func TestFleetUpdateReportsFailureForTamperedManifest(t *testing.T) {
+	state := t.TempDir()
+	source, client, keys, requests := updateFixture(t, "v1.1.0", []byte("candidate"), nil, true, func(http.ResponseWriter, *http.Request) {})
+	installed, err := parseUpdateVersion("v1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	updater := agentUpdater{ctx: ctx, store: Store{Dir: state}, keys: keys, http: client, version: "v1.0.0", installed: installed}
+	target := updateTarget{"6f189ddd-03db-45f1-b13d-2b46d6529a61", source}
+	for {
+		status := updater.observe(target, int64(1), func() string { return "active" })
+		if status["stage"] == "failed" {
+			if status["work"] != "active" || len(status) != 5 || requests.Load() != 0 {
+				t.Fatalf("unexpected failure status or request count: %v, %d", status, requests.Load())
+			}
+			return
+		}
+		if err := waitBackoff(ctx, 10*time.Millisecond); err != nil {
+			t.Fatal("no failure status for invalid signature")
+		}
+	}
+}
+
+func TestLegacyUpdateDoesNotAssumeSavedStartIsIdle(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	dir := store.executionDir("previous-execution")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicJSON(filepath.Join(dir, "metadata.json"), LocalExecution{State: "starting"}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !uncertainLegacyWork(store) {
+		t.Fatal("an unresolved spawn intent was treated as settled after restart")
+	}
+}
+
 func TestStageUpdateRecoversAndPreservesState(t *testing.T) {
 	state := t.TempDir()
 	existing := []string{"identity.json", "workspaces/WS-1/metadata.json", "executions/EX-1/status.json", "v2/journal/example.json"}

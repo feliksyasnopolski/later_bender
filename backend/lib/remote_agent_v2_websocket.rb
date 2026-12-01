@@ -153,6 +153,7 @@ class RemoteAgentV2Websocket
       when "output_chunk", "output_end" then enqueue(:output, message)
       when "input_ack" then enqueue(:input_ack, message)
       when "cleanup_result" then enqueue(:cleanup, message)
+      when "update_status" then enqueue(:update_status, message)
       else raise IOError
       end
     end
@@ -171,10 +172,16 @@ class RemoteAgentV2Websocket
       sent = []
       cleanup = nil
       retry_after = {}
+      next_update = monotonic
       until @work.closed?
         type, message = @work.pop
         case type
         when :commands
+          if env["HTTP_X_REMOTE_AGENT_UPDATE_VERSION"] && monotonic >= next_update
+            next_update = monotonic + 2
+            target = database { RemoteAgentV2.update_target(@session, env["HTTP_X_REMOTE_AGENT_UPDATE_VERSION"]) }
+            @responses.push(target, true) if target
+          end
           commands = database { RemoteAgentV2.commands(@session, sent:) }
           commands.each do |command|
             @responses.push(command, true)
@@ -197,6 +204,8 @@ class RemoteAgentV2Websocket
           end
         when :heartbeat
           database { RemoteAgentV2.heartbeat!(@session) }
+        when :update_status
+          database { RemoteAgentV2.record_update_status!(@session, message) }
         when :report
           ack = database { RemoteAgentV2.ingest(@session, message) }
           @responses.push(ack, true)

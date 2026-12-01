@@ -171,6 +171,8 @@ class RemoteAgentV2
     return unless session.v2_journal_id
 
     with_session(session) do |agent|
+      next if agent.update_fence?
+
       placement = cleanup_eligible(agent, session.v2_journal_id).where.not(operation_id: skip).order(:id).first
       next unless placement
 
@@ -243,6 +245,8 @@ class RemoteAgentV2
 
   def self.input_commands(session)
     with_session(session) do |agent|
+      next [] if agent.update_fence?
+
       operation = current_inputs!(agent, session.generation).find { |entry| entry.state == "pending" }
       next [] unless operation
 
@@ -331,6 +335,16 @@ class RemoteAgentV2
     with_session(session) { session.update!(last_heartbeat_at: Time.current) }
   end
 
+  def self.update_target(session, installed)
+    RemoteAgentReleaseTarget.frame(session, installed, &method(:with_session))
+  end
+
+  def self.record_update_status!(session, message)
+    with_session(session) { |agent| RemoteAgentReleaseTarget.observe!(agent, session, message) }
+  rescue ArgumentError
+    raise Invalid
+  end
+
   def self.disconnect!(session)
     with_session(session) do |agent|
       current_inputs!(agent, nil)
@@ -342,6 +356,8 @@ class RemoteAgentV2
 
   def self.commands(session, sent: [])
     with_session(session) do |agent|
+      next [] if agent.update_fence?
+
       now = Time.current
       executions = executions_for(agent)
       cancels = cancellation_frames(executions, session, sent)
@@ -376,6 +392,8 @@ class RemoteAgentV2
       raise Invalid unless execution.v2_journal_id
 
       ack = message.slice("generation", "execution_id", "command_id", "receipt_id").merge("type" => "command_ack")
+      next ack.merge("disposition" => "deferred") if agent.update_fence?
+
       next ack.merge("disposition" => "cancelled") unless execution.workspace.remote_workspace_placement.state == "ready"
 
       if execution.v2_claim_conflict? || (execution.v2_claim_receipt_id && execution.v2_claim_receipt_id != receipt)

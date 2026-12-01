@@ -1,31 +1,67 @@
 class RemoteAgentTransport
   def self.operations(session)
-    agent = current_agent!(session)
+    with_session(session) do |agent|
+      { "operations" => agent.update_fence? ? drain_polls(agent) : dispatch(agent) }
+    end
+  end
+
+  def self.update_target(session, installed)
+    RemoteAgentReleaseTarget.frame(session, installed, &method(:with_session))
+  end
+
+  def self.record_update_status!(session, message)
+    with_session(session) { |agent| RemoteAgentReleaseTarget.observe!(agent, session, message) }
+  end
+
+  def self.with_session(session)
+    RemoteAgent.transaction do
+      agent = RemoteAgent.lock.find(session.remote_agent_id)
+      current_agent!(RemoteAgentSession.find(session.id), agent)
+      yield agent
+    end
+  end
+
+  def self.dispatch(agent)
     placements = agent.remote_workspace_placements.legacy
       .where(state: %w[pending preparing]).includes(:workspace).order(:created_at)
     placements.each { |placement| placement.update!(state: "preparing") if placement.state == "pending" }
-    executions = WorkspaceExecution.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy)
-      .where(remote_workspace_placements: { remote_agent_id: agent.id }, state: "running")
+    executions = running_executions(agent)
       .where("workspace_executions.remote_start_accepted_at IS NULL OR workspace_executions.remote_next_poll_at IS NULL OR workspace_executions.remote_next_poll_at <= ?", Time.current)
       .includes(workspace: :remote_workspace_placement).order(:created_at)
     data_operations = RemoteWorkspaceOperation.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy)
       .where(remote_workspace_placements: { remote_agent_id: agent.id }, state: %w[pending running]).includes(:workspace).order(:created_at)
-    {
-      "operations" => placements.map(&:prepare_payload) + data_operations.map { |operation|
-        operation.update!(state: "running") if operation.state == "pending"
-        { "type" => operation.kind, "workspace" => operation.workspace.ref, "operation_id" => operation.operation_id, "spec_hash" => operation.spec_hash, "spec" => operation.spec }
-      } + executions.map { |execution|
-        placement = execution.workspace.remote_workspace_placement
-        if execution.cancel_operation_id.present?
-          placement.cancel_payload(execution)
-        elsif execution.remote_start_accepted_at.present? && agent.capabilities["execution_status_poll"] == true
-          execution.update!(remote_next_poll_at: 2.seconds.from_now)
-          placement.execution_payload(execution).merge("type" => "poll_execution")
-        else
-          placement.execution_payload(execution)
-        end
-      }
+    placements.map(&:prepare_payload) + data_operations.map { |operation|
+      operation.update!(state: "running") if operation.state == "pending"
+      { "type" => operation.kind, "workspace" => operation.workspace.ref, "operation_id" => operation.operation_id, "spec_hash" => operation.spec_hash, "spec" => operation.spec }
+    } + executions.map { |execution|
+      placement = execution.workspace.remote_workspace_placement
+      if execution.cancel_operation_id.present?
+        placement.cancel_payload(execution)
+      elsif execution.remote_start_accepted_at.present? && agent.capabilities["execution_status_poll"] == true
+        execution.update!(remote_next_poll_at: 2.seconds.from_now)
+        placement.execution_payload(execution).merge("type" => "poll_execution")
+      else
+        placement.execution_payload(execution)
+      end
     }
+  end
+
+  def self.running_executions(agent)
+    WorkspaceExecution.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy)
+      .where(remote_workspace_placements: { remote_agent_id: agent.id }, state: "running")
+  end
+
+  def self.drain_polls(agent)
+    return [] unless agent.capabilities["execution_status_poll"] == true
+
+    # Only observe starts whose acceptance is already durable. Replaying a
+    # start, cancellation, placement or file command could apply a side effect.
+    running_executions(agent).where.not(remote_start_accepted_at: nil)
+      .where("remote_next_poll_at IS NULL OR remote_next_poll_at <= ?", Time.current)
+      .includes(workspace: :remote_workspace_placement).map do |execution|
+        execution.update!(remote_next_poll_at: 2.seconds.from_now)
+        execution.workspace.remote_workspace_placement.execution_payload(execution).except("spec").merge("type" => "poll_execution")
+      end
   end
 
   def self.heartbeat(session, advertisement)
@@ -68,9 +104,8 @@ class RemoteAgentTransport
     { "operation_id" => operation_id, "workspace" => execution.workspace.ref, "execution" => execution.ref, "state" => execution.state }
   end
 
-  def self.current_agent!(session)
-    session.reload
-    agent = session.remote_agent
+  def self.current_agent!(session, agent = nil)
+    agent ||= session.reload.remote_agent
     raise SecurityError unless session.disconnected_at.nil? && agent.enabled? && agent.revoked_at.nil? && !agent.execution_reporting_v2? && session.generation == agent.session_generation
     agent
   end
@@ -147,5 +182,5 @@ class RemoteAgentTransport
     value
   end
 
-  private_class_method :apply_placement_result!, :apply_execution_result!, :bounded_output, :printable_value
+  private_class_method :with_session, :dispatch, :running_executions, :drain_polls, :apply_placement_result!, :apply_execution_result!, :bounded_output, :printable_value
 end

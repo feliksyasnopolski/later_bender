@@ -152,6 +152,8 @@ class RemoteAgentWebsocket
         log_event("heartbeat_committed", trace: duration_ms < SLOW_MILLISECONDS, duration_ms:)
       when "result"
         ingest_result(message, raw.bytesize)
+      when "update_status"
+        database { RemoteAgentTransport.record_update_status!(@session, message) }
       else
         raise ArgumentError, "unknown WSS message type"
       end
@@ -164,6 +166,11 @@ class RemoteAgentWebsocket
 
     def dispatch_operations
       started = monotonic_time
+      if env["HTTP_X_REMOTE_AGENT_UPDATE_VERSION"] && (!@next_update || started >= @next_update)
+        @next_update = started + 2
+        target = database { RemoteAgentTransport.update_target(@session, env["HTTP_X_REMOTE_AGENT_UPDATE_VERSION"]) }
+        send_json(target) if target
+      end
       operations = database { RemoteAgentTransport.operations(@session) }.fetch("operations")
       duration_ms = elapsed_ms(started)
       if duration_ms >= SLOW_MILLISECONDS

@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_01_110000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_01_120000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -257,6 +257,12 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_110000) do
     t.index ["user_id"], name: "index_remote_agent_enrollment_tokens_on_user_id"
   end
 
+  create_table "remote_agent_release_targets", force: :cascade do |t|
+    t.string "manifest_url"
+    t.uuid "directive_id"
+    t.check_constraint "id = 1", name: "remote_agent_release_target_singleton"
+  end
+
   create_table "remote_agent_sessions", force: :cascade do |t|
     t.datetime "connected_at", null: false
     t.datetime "created_at", null: false
@@ -290,6 +296,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_110000) do
     t.datetime "updated_at", null: false
     t.bigint "user_id", null: false
     t.boolean "execution_reporting_v2", default: false, null: false
+    t.uuid "update_fence"
+    t.jsonb "update_observation"
     t.index ["user_id", "public_number"], name: "index_remote_agents_on_user_id_and_public_number", unique: true
     t.index ["user_id", "ref"], name: "index_remote_agents_on_user_id_and_ref", unique: true
     t.index ["user_id"], name: "index_remote_agents_on_user_id"

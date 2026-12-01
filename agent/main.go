@@ -265,6 +265,7 @@ type Client struct {
 	HTTP    *http.Client
 	Token   string
 	Session string
+	updates *agentUpdater
 }
 
 const fileTransferTimeout = 15 * time.Minute
@@ -1257,14 +1258,15 @@ type operationJob struct {
 // loss therefore does not restart an HTTP/file operation; its cached result is
 // offered on the next connection until the server acknowledges it.
 type operationDispatcher struct {
-	ctx     context.Context
-	client  *Client
-	store   Store
-	execute func(Operation) map[string]any
-	mu      sync.Mutex
-	jobs    map[string]*operationJob
-	queue   chan Operation
-	ready   chan struct{}
+	ctx           context.Context
+	client        *Client
+	store         Store
+	execute       func(Operation) map[string]any
+	mu            sync.Mutex
+	jobs          map[string]*operationJob
+	queue         chan Operation
+	ready         chan struct{}
+	uncertainWork bool
 }
 
 func newOperationDispatcher(ctx context.Context, client *Client, store Store) *operationDispatcher {
@@ -1403,6 +1405,31 @@ func (d *operationDispatcher) acknowledge(operationID string) {
 	d.mu.Unlock()
 }
 
+func (d *operationDispatcher) updateWork() string {
+	d.mu.Lock()
+	busy := len(d.jobs) != 0
+	d.mu.Unlock()
+	if busy {
+		return "active"
+	}
+	executionMu.Lock()
+	defer executionMu.Unlock()
+	for _, execution := range executions {
+		if !execution.mu.TryLock() {
+			return "active"
+		}
+		state := execution.State
+		execution.mu.Unlock()
+		if state == "running" || state == "starting" {
+			return "active"
+		}
+	}
+	if d.uncertainWork {
+		return "unknown"
+	}
+	return "idle"
+}
+
 func (h *rttHealth) observe(sample time.Duration) bool {
 	baseline := sample
 	if len(h.samples) > 0 {
@@ -1444,6 +1471,9 @@ func websocketURL(base string) string {
 func run(ctx context.Context, c *Client, store Store, id *Identity) error {
 	backoff := time.Second
 	dispatcher := newOperationDispatcher(ctx, c, store)
+	if c.updates != nil {
+		dispatcher.uncertainWork = uncertainLegacyWork(store)
+	}
 	for {
 		if _, err := authenticate(ctx, c, id); err != nil {
 			log.Printf("remote_agent_wss event=authentication_failed agent=%q error_type=%T", id.Ref, err)
@@ -1467,6 +1497,7 @@ func run(ctx context.Context, c *Client, store Store, id *Identity) error {
 func runWSS(ctx context.Context, c *Client, store Store, id *Identity, dispatcher *operationDispatcher) (returnErr error) {
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	header := http.Header{"Authorization": []string{"Bearer " + c.Session}}
+	c.updates.advertise(header)
 	conn, response, err := dialer.DialContext(ctx, websocketURL(c.Base), header)
 	diagnostics := newWSSDiagnostics(id, response)
 	if err != nil {
@@ -1573,6 +1604,15 @@ func runWSS(ctx context.Context, c *Client, store Store, id *Identity, dispatche
 		case message := <-readCh:
 			switch message.Type {
 			case "ready":
+			case "update_target":
+				target := updateTarget{stringValue(message.Payload["directive_id"]), stringValue(message.Payload["manifest_url"])}
+				generation, _ := message.Payload["generation"].(float64)
+				status := c.updates.observe(target, int64(generation), dispatcher.updateWork)
+				if status != nil {
+					if err := send("update_status", status); err != nil {
+						return err
+					}
+				}
 			case "ping":
 				started := time.Now()
 				if err := send("pong", map[string]string{"type": "pong", "id": message.ID}); err != nil {
@@ -1816,6 +1856,9 @@ func main() {
 	}
 	if id.ServerURL != c.Base {
 		log.Fatalf("state belongs to server %s", id.ServerURL)
+	}
+	if strings.HasPrefix(websocketURL(c.Base), "wss://") {
+		c.updates = newAgentUpdater(ctx, s)
 	}
 	switch *protocol {
 	case "v1":

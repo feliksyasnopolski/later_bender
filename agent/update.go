@@ -329,19 +329,23 @@ func writeUpdateAsset(ctx context.Context, client *http.Client, path string, ass
 	}
 	defer body.Close()
 	return writeUpdateFile(path, func(file *os.File) error {
-		hash := sha256.New()
-		n, err := io.Copy(io.MultiWriter(file, hash), io.LimitReader(body, asset.Size+1))
-		if err != nil {
-			return fmt.Errorf("download update asset: %w", err)
-		}
-		if n != asset.Size {
-			return fmt.Errorf("update asset size mismatch: received %d, expected %d", n, asset.Size)
-		}
-		if !bytes.Equal(hash.Sum(nil), digest) {
-			return errors.New("update asset SHA-256 mismatch")
-		}
-		return nil
+		return verifyUpdateAsset(file, body, asset, digest)
 	})
+}
+
+func verifyUpdateAsset(dst io.Writer, src io.Reader, asset updateAsset, digest []byte) error {
+	hash := sha256.New()
+	n, err := io.Copy(io.MultiWriter(dst, hash), io.LimitReader(src, asset.Size+1))
+	if err != nil {
+		return err
+	}
+	if n != asset.Size {
+		return fmt.Errorf("update asset size mismatch: received %d, expected %d", n, asset.Size)
+	}
+	if !bytes.Equal(hash.Sum(nil), digest) {
+		return errors.New("update asset SHA-256 mismatch")
+	}
+	return nil
 }
 
 func writeUpdateFile(path string, write func(*os.File) error) error {

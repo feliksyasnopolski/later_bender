@@ -76,28 +76,9 @@ module Api
     end
 
     def operations
-      operations = @session.remote_agent.remote_workspace_placements.legacy
-        .where(state: %w[pending preparing]).includes(:workspace).order(:created_at)
-      operations.each { |placement| placement.update!(state: "preparing") if placement.state == "pending" }
-      executions = WorkspaceExecution.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy)
-        .where(remote_workspace_placements: { remote_agent_id: @session.remote_agent.id }, state: "running")
-        .where("workspace_executions.remote_start_accepted_at IS NULL OR workspace_executions.remote_next_poll_at IS NULL OR workspace_executions.remote_next_poll_at <= ?", Time.current)
-        .includes(workspace: :remote_workspace_placement).order(:created_at)
-      execution_operations = executions.map do |execution|
-        placement = execution.workspace.remote_workspace_placement
-        if execution.cancel_operation_id.present?
-          placement.cancel_payload(execution)
-        elsif execution.remote_start_accepted_at.present? && @session.remote_agent.capabilities["execution_status_poll"] == true
-          execution.update!(remote_next_poll_at: 2.seconds.from_now)
-          placement.execution_payload(execution).merge("type" => "poll_execution")
-        else
-          placement.execution_payload(execution)
-        end
-      end
-      data_operations = RemoteWorkspaceOperation.joins(workspace: :remote_workspace_placement).merge(Workspace.legacy)
-        .where(remote_workspace_placements: { remote_agent_id: @session.remote_agent.id }, state: %w[pending running]).includes(:workspace).order(:created_at)
-      data_operations.each { |operation| operation.update!(state: "running") if operation.state == "pending" }
-      render json: { operations: operations.map(&:prepare_payload) + data_operations.map { |operation| { "type" => operation.kind, "workspace" => operation.workspace.ref, "operation_id" => operation.operation_id, "spec_hash" => operation.spec_hash, "spec" => operation.spec } } + execution_operations }
+      render json: RemoteAgentTransport.operations(@session)
+    rescue SecurityError, ActiveRecord::RecordNotFound
+      head :unauthorized
     end
 
     def operation_result

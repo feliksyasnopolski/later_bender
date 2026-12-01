@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,14 +22,32 @@ type v2ExecutionJob struct {
 // at most one owner per journal claim, including during preflight. A new
 // generation can replace a pending grant while an old one unwinds.
 type v2Supervisor struct {
-	ctx      context.Context
-	journal  *v2Journal
-	fail     func(error)
-	slots    chan struct{}
-	cleanups chan v2CleanupRequest
-	workers  sync.WaitGroup
-	mu       sync.Mutex
-	jobs     map[string]*v2ExecutionJob
+	ctx         context.Context
+	journal     *v2Journal
+	fail        func(error)
+	slots       chan struct{}
+	cleanups    chan v2CleanupRequest
+	cleanupWork atomic.Int32
+	workers     sync.WaitGroup
+	mu          sync.Mutex
+	jobs        map[string]*v2ExecutionJob
+}
+
+func (s *v2Supervisor) updateWork() string {
+	s.mu.Lock()
+	busy := len(s.jobs) > 0
+	s.mu.Unlock()
+	if busy || s.cleanupWork.Load() > 0 {
+		return "active"
+	}
+	s.journal.mu.RLock()
+	defer s.journal.mu.RUnlock()
+	for _, entry := range s.journal.items {
+		if entry.SpawnIntent && !entry.terminal() || len(entry.Reports) > 0 && entry.Reports[len(entry.Reports)-1].Event == "unknown" {
+			return "unknown"
+		}
+	}
+	return "idle"
 }
 
 func newV2Supervisor(ctx context.Context, journal *v2Journal, fail func(error)) *v2Supervisor {

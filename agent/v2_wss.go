@@ -26,6 +26,7 @@ const (
 type v2Frame struct {
 	v2Command
 	v2OutputACK
+	updateTarget
 	DestroyID     string    `json:"destroy_command_id"`
 	Type          string    `json:"type"`
 	Kind          string    `json:"kind"`
@@ -76,6 +77,7 @@ func runV2(ctx context.Context, client *Client, store Store, identity *Identity)
 	go v2Worker(ctx, &workers, commands, journal.claim, fail)
 	go v2Worker(ctx, &workers, acks, journal.acknowledge, fail)
 	go v2Worker(ctx, &workers, supervisor.cleanups, func(request v2CleanupRequest) error {
+		defer supervisor.cleanupWork.Add(-1)
 		if request.socket.Err() == nil {
 			request.reply(supervisor.cleanup(request.socket, request.command))
 		}
@@ -130,6 +132,7 @@ func connectV2(ctx context.Context, client *Client, journal *v2Journal, commands
 	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second, Subprotocols: []string{v2Protocol}}
 	url := strings.TrimSuffix(websocketURL(client.Base), "/api/remote-agent/stream") + v2Path
 	headers := http.Header{"Authorization": {"Bearer " + client.Session}, "X-Remote-Agent-Journal-Id": {journal.id}}
+	client.updates.advertise(headers)
 	conn, response, err := dialer.DialContext(ctx, url, headers)
 	if err != nil {
 		if response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusBadRequest) {
@@ -179,10 +182,10 @@ func connectV2(ctx context.Context, client *Client, journal *v2Journal, commands
 			return v2ProtocolError{"v2 journal admission was not negotiated"}
 		}
 	}
-	return exchangeV2(socket, conn, journal, commands, supervisor, acks, ready, dialAt, frames)
+	return exchangeV2(socket, conn, journal, commands, supervisor, acks, ready, dialAt, frames, client.updates)
 }
 
-func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal, commands chan<- v2Command, supervisor *v2Supervisor, acks chan<- v2Report, ready v2Frame, dialAt time.Time, frames <-chan v2Frame) error {
+func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal, commands chan<- v2Command, supervisor *v2Supervisor, acks chan<- v2Report, ready v2Frame, dialAt time.Time, frames <-chan v2Frame, updates *agentUpdater) error {
 	var outputSends chan v2OutputPiece
 	var outputReplies chan v2Frame
 	var outputErrors chan error
@@ -206,6 +209,7 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 	sentClaims := make(map[string]bool)
 	var claim v2Entry
 	var claimSentAt time.Time
+	var retryClaimAt time.Time
 	var input v2InputAssembly
 	inputReplies := make(chan v2InputACK, v2ProcessSlots*2)
 	cleanupReplies := make(chan v2CleanupResult, 1)
@@ -232,7 +236,7 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 				pending, sentAt = report, time.Now()
 			}
 		}
-		if claim.ReceiptID == "" {
+		if claim.ReceiptID == "" && time.Now().After(retryClaimAt) {
 			if candidate, ok := journal.nextClaim(sentClaims); ok {
 				cmd := candidate.Command
 				_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
@@ -272,6 +276,13 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 				continue
 			}
 			switch frame.Type {
+			case "update_target":
+				if status := updates.observe(frame.updateTarget, ready.Generation, supervisor.updateWork); status != nil {
+					_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+					if err := conn.WriteJSON(status); err != nil {
+						return err
+					}
+				}
 			case "output_ack":
 				if outputReplies == nil {
 					continue
@@ -294,6 +305,11 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 				}
 			case "command_ack":
 				if claim.ReceiptID == "" || frame.ReceiptID != claim.ReceiptID || frame.ExecutionID != claim.Command.ExecutionID || frame.CommandID != claim.Command.CommandID {
+					continue
+				}
+				if frame.Disposition == "deferred" {
+					claim = v2Entry{}
+					retryClaimAt = time.Now().Add(2 * time.Second)
 					continue
 				}
 				sentClaims[claim.Command.ExecutionID] = true
@@ -326,9 +342,11 @@ func exchangeV2(socket context.Context, conn *websocket.Conn, journal *v2Journal
 					default: // Rails times out and replays the durable request.
 					}
 				}
+				supervisor.cleanupWork.Add(1)
 				select {
 				case supervisor.cleanups <- v2CleanupRequest{socket, command, reply}:
 				default:
+					supervisor.cleanupWork.Add(-1)
 					reply("pending")
 				}
 			case "input_execution":
