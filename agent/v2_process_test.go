@@ -67,3 +67,26 @@ func TestV2LateStopPreservesNaturalExit(t *testing.T) {
 		t.Fatalf("a pending cancel or timeout relabeled an already exited process: %+v", report)
 	}
 }
+
+func TestV2ExecutionWithoutTimeoutSupervisesUntilExit(t *testing.T) {
+	spec := v2ExecutionSpec{Stdin: "ready\n"}
+	deadline := spec.deadline(time.Now())
+	if !deadline.IsZero() {
+		t.Fatalf("execution without a requested timeout has deadline %v", deadline)
+	}
+	cmd := exec.Command("/bin/sh", "-c", `read -r line && [ "$line" = ready ]`)
+	terminal, err := prepareV2ProcessIO(cmd, spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer terminal.close()
+	if err := terminal.start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	report := superviseV2Process(ctx, nil, cmd, deadline, terminal, newV2InputMailbox())
+	if report.Event != "finished" || report.ExitCode == nil || *report.ExitCode != 0 || report.StopCause != "" || report.TerminatingSignal != "" {
+		t.Fatalf("execution did not complete normally after receiving stdin: %+v", report)
+	}
+}

@@ -553,7 +553,9 @@ class RemoteAgentRuntime
       raise Invalid if report.key?("stop_cause") && !STOP_STATES.key?(cause)
       raise Invalid if cause == "cancelled" && !execution.cancel_operation_id?
 
-      execution.update!(state: STOP_STATES.fetch(cause, "exited"), finished_at: parse_time(report["finished_at"]), exit_code: report["exit_code"], terminating_signal: signal)
+      # Older agents applied a default timeout. Keep their exit evidence without labeling it a requested timeout.
+      state = cause == "timeout" && execution.requested_timeout_seconds.nil? ? "exited" : STOP_STATES.fetch(cause, "exited")
+      execution.update!(state:, finished_at: parse_time(report["finished_at"]), exit_code: report["exit_code"], terminating_signal: signal)
     else
       allowed = event == "unknown" ? %w[queued running] : %w[queued]
       allowed += [ "not_started" ] if event == "not_started" && execution.cancel_operation_id? && !execution.v2_claim_receipt_id?

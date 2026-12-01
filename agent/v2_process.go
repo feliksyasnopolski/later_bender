@@ -28,11 +28,15 @@ func superviseV2Process(ctx context.Context, stopped <-chan struct{}, cmd *exec.
 	}()
 	var observation v2ExitObservation
 	var cause string
-	timer := time.NewTimer(time.Until(deadline))
-	defer timer.Stop()
+	var timeout <-chan time.Time
+	if !deadline.IsZero() {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		timeout = timer.C
+	}
 	defer terminal.closePipe()
 	stopping := func() bool {
-		return v2Stopped(stopped) || ctx.Err() != nil || !time.Now().Before(deadline)
+		return v2Stopped(stopped) || ctx.Err() != nil || (!deadline.IsZero() && !time.Now().Before(deadline))
 	}
 	mayWrite := func() bool {
 		if stopping() {
@@ -55,7 +59,7 @@ observe:
 		case <-stopped:
 			cause = "cancelled"
 			break observe
-		case <-timer.C:
+		case <-timeout:
 			cause = "timeout"
 			break observe
 		case <-ctx.Done():

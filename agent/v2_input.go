@@ -99,7 +99,7 @@ func (io *v2ProcessIO) close() {
 
 func (io *v2ProcessIO) write(data []byte, deadline time.Time) (int, bool) {
 	writeDeadline := time.Now().Add(v2WriteLimit)
-	if deadline.Before(writeDeadline) {
+	if !deadline.IsZero() && deadline.Before(writeDeadline) {
 		writeDeadline = deadline
 	}
 	if io.input == nil || io.input.SetWriteDeadline(writeDeadline) != nil {

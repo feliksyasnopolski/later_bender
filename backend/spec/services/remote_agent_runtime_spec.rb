@@ -194,6 +194,25 @@ RSpec.describe RemoteAgentRuntime do
     expect(execution.workspace.workspace_events.order(:sequence).map { |event| event.payload.fetch("state") }).to eq(%w[queued running lost])
   end
 
+  { nil => "exited", 1 => "timed_out" }.each do |timeout_seconds, expected_state|
+    it "records a timeout stop as #{expected_state} when the requested timeout is #{timeout_seconds.inspect}" do
+      execution = described_class.submit!(placement, argv: [ "/bin/sleep", "20" ], timeout_seconds:)
+      session = attach(agent)
+      described_class.accept_claim(session, claim(described_class.commands(session).sole))
+      spawn = started(execution, session)
+      described_class.ingest(session, spawn)
+      manifest = %w[stderr stdout].index_with { { "retained_bytes" => 0, "truncated" => false, "capture_failed" => false } }
+      finished = spawn.except("started_at").merge("event" => "finished", "revision" => 2, "report_id" => SecureRandom.uuid,
+        "finished_at" => (Time.iso8601(spawn.fetch("started_at")) + 1).iso8601(6), "exit_code" => -1,
+        "stop_cause" => "timeout", "terminating_signal" => "SIGTERM", "output" => manifest)
+
+      expect(described_class.ingest(session, finished)).to include("disposition" => "committed")
+      expect(execution.reload).to have_attributes(state: expected_state, requested_timeout_seconds: timeout_seconds, terminating_signal: "SIGTERM")
+      event = execution.workspace.workspace_events.order(:sequence).last
+      expect(WorkspaceEventProjection.call(event)).to include("state" => expected_state, "requested_timeout_seconds" => timeout_seconds&.to_f)
+    end
+  end
+
   it "fences retired sessions and separates generation from exact receipt identity" do
     execution
     original = attach(agent)

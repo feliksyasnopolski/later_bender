@@ -254,28 +254,44 @@ test("read_workspace_transcript rejects malformed backend events at the tool bou
   await server.close();
 });
 
-test("exec_workspace publishes terminal and running projections through tools/call", async () => {
+test("exec_workspace returns the latest projection when observation expires and surfaces explicit timeouts", async () => {
   const server = new McpServer({ name: "test", version: "1" });
   const execution = (state: string) => ({ ref: "WSE-1", workspace: "WS-1", sequence: 1, state, invocation: { kind: "shell", command: "printf out; printf err >&2" }, cwd: "/workspace", env: {}, secret_env_names: [], started_at: "2026-01-01T00:00:00Z", finished_at: state === "running" ? null : "2026-01-01T00:00:01Z", exit_code: state === "exited" ? 0 : null, terminating_signal: null, requested_timeout_seconds: state === "timed_out" ? 1 : null, stdout: { format: "text", data: state === "running" ? "" : "out", total_byte_size: state === "running" ? 0 : 3, inline_complete: state !== "running", next_cursor: state === "running" ? "0" : null }, stderr: { format: "text", data: state === "running" ? "" : "err", total_byte_size: state === "running" ? 0 : 3, inline_complete: state !== "running", next_cursor: state === "running" ? "0" : null } });
-  const api = { executeWorkspace: async (input: Record<string, unknown>) => execution(input.timeout_seconds ? "timed_out" : input.command === "long" ? "running" : "exited") } as unknown as LaterBenderApi;
+  const submissions: Record<string, unknown>[] = [];
+  const api = {
+    executeWorkspace: async (input: Record<string, unknown>) => {
+      submissions.push(input);
+      return execution(input.timeout_seconds ? "timed_out" : input.command === "long" ? "running" : "exited");
+    },
+    getWorkspaceExecutionByRef: async (ref: string) => {
+      assert.equal(ref, "WSE-1");
+      const latest = execution("running");
+      return { ...latest, stdout: { ...latest.stdout, data: "partial", total_byte_size: 7, next_cursor: "7" } };
+    },
+  } as unknown as LaterBenderApi;
   registerWorkspaceTools(server, api);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1" });
   await server.connect(serverTransport);
   await client.connect(clientTransport);
   const terminal = await client.callTool({ name: "exec_workspace", arguments: { context_id: 42, workspace: "WS-1", command: "short" } });
-  const running = await client.callTool({ name: "exec_workspace", arguments: { context_id: 42, workspace: "WS-1", command: "long", wait_seconds: 0 } });
+  const running = await client.callTool({ name: "exec_workspace", arguments: { context_id: 42, workspace: "WS-1", command: "long", wait_seconds: 0.05 } });
   assert.equal((terminal.structuredContent as any).execution.state, "exited");
   assert.equal((terminal.structuredContent as any).execution.stdout.data, "out");
   assert.equal((terminal.structuredContent as any).execution.stderr.data, "err");
   assert.equal((terminal.structuredContent as any).execution.stdout.next_cursor, null);
   assert.equal((terminal.structuredContent as any).execution.stderr.next_cursor, null);
   assert.equal((running.structuredContent as any).execution.state, "running");
-  assert.equal((running.structuredContent as any).execution.stdout.next_cursor, "0");
+  assert.equal((running.structuredContent as any).execution.requested_timeout_seconds, null);
+  assert.equal((running.structuredContent as any).execution.terminating_signal, null);
+  assert.equal((running.structuredContent as any).execution.stdout.data, "partial");
+  assert.equal((running.structuredContent as any).execution.stdout.next_cursor, "7");
   assert.equal((running.structuredContent as any).execution.stderr.next_cursor, "0");
+  assert.deepEqual(submissions[1], { workspace: "WS-1", command: "long" });
   const timeout = await client.callTool({ name: "exec_workspace", arguments: { context_id: 42, workspace: "WS-1", command: "sleep 2", timeout_seconds: 1 } });
   assert.equal((timeout.structuredContent as any).execution.state, "timed_out");
   assert.equal((timeout.structuredContent as any).execution.requested_timeout_seconds, 1);
+  assert.deepEqual(submissions[2], { workspace: "WS-1", command: "sleep 2", timeout_seconds: 1 });
   await client.close();
   await server.close();
 });

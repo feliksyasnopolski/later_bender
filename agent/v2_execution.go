@@ -19,7 +19,6 @@ import (
 )
 
 const v2OutputLimit = 1024 * 1024
-const v2DefaultTimeout = 10 * time.Second
 
 type v2Offer struct {
 	claim    v2Entry
@@ -130,11 +129,11 @@ type v2ExecutionSpec struct {
 	SecretEnvNames []string          `json:"secret_env_names"`
 }
 
-func (spec v2ExecutionSpec) timeout() time.Duration {
+func (spec v2ExecutionSpec) deadline(started time.Time) time.Time {
 	if spec.TimeoutSeconds == nil {
-		return v2DefaultTimeout
+		return time.Time{}
 	}
-	return time.Duration(math.Round(*spec.TimeoutSeconds * float64(time.Second)))
+	return started.Add(time.Duration(math.Round(*spec.TimeoutSeconds * float64(time.Second))))
 }
 
 func (command v2Command) spec() (v2ExecutionSpec, error) {
@@ -261,7 +260,7 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan s
 	defer cancel()
 	result := make(chan v2Report, 1)
 	go func() {
-		result <- superviseV2Process(processCtx, stopped, cmd, started.Add(spec.timeout()), terminal, input)
+		result <- superviseV2Process(processCtx, stopped, cmd, spec.deadline(started), terminal, input)
 	}()
 	startedUTC := started.UTC()
 	startedErr := j.append(ref, v2Report{Event: "started", StartedAt: &startedUTC})
