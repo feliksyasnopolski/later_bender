@@ -63,7 +63,7 @@ a key already embedded in an installed binary.
 
 ### Prepare and sign one fleet release
 
-1. The existing tag workflow builds Linux amd64/arm64, macOS arm64, and Windows
+1. The existing tag workflow builds Linux amd64/arm64, macOS amd64/arm64, and Windows
    amd64 binaries. For a stable `vMAJOR.MINOR.PATCH` tag it gathers the same
    versioned assets into a **draft** GitHub release. The workflow never signs.
 2. Transfer the draft binaries and `manifest.json` to the offline workstation.

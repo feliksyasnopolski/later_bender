@@ -35,6 +35,7 @@ def sign(root, expected_tag, expected_commit, key):
     names = {
         "later-bender-agent-linux-amd64",
         "later-bender-agent-linux-arm64",
+        "later-bender-agent-darwin-amd64",
         "later-bender-agent-darwin-arm64",
         "later-bender-agent-windows-amd64.exe",
     }

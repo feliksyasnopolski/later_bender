@@ -41,6 +41,9 @@ jobs:
             goarch: arm64
             ext: ''
           - goos: darwin
+            goarch: amd64
+            ext: ''
+          - goos: darwin
             goarch: arm64
             ext: ''
           - goos: windows
@@ -121,6 +124,7 @@ jobs:
           expected = {
               "later-bender-agent-linux-amd64",
               "later-bender-agent-linux-arm64",
+              "later-bender-agent-darwin-amd64",
               "later-bender-agent-darwin-arm64",
               "later-bender-agent-windows-amd64.exe",
           }
