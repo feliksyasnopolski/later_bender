@@ -125,7 +125,7 @@ func testRailsFleetUpdate(t *testing.T, old, asset []byte, signer ed25519.Privat
 	workspace := stringValue(api.request(t, "POST", "/api/workspaces", `{"target":"RA-1","executor":"native"}`)["ref"])
 	placement := fixtureEval(t, fixture, `puts JSON.generate(key: RemoteWorkspacePlacement.sole.reporting_key)`)
 	workDir := filepath.Join(state, "v2", "workspaces", stringValue(placement["key"]))
-	ref := stringValue(api.request(t, "POST", "/api/workspaces/"+workspace+"/executions", fmt.Sprintf(`{"command":%q,"timeout_seconds":45}`, command))["ref"])
+	ref := stringValue(api.request(t, "POST", "/api/workspaces/"+workspace+"/executions", fmt.Sprintf(`{"command":%q,"cwd":"/workspace","timeout_seconds":45}`, command))["ref"])
 	fixtureWait(t, ctx, "Rails acknowledged the active child", fault.started.Load)
 	journalID, err := os.ReadFile(filepath.Join(state, "v2", "journal-id"))
 	if err != nil {
@@ -141,7 +141,7 @@ func testRailsFleetUpdate(t *testing.T, old, asset []byte, signer ed25519.Privat
 		status := mapValue(value["observation"])
 		return value["fence"] != nil && status["stage"] == "staging" && status["work"] == "active"
 	})
-	api.request(t, "POST", "/api/workspaces/"+workspace+"/executions", `{"command":"touch resumed","timeout_seconds":5}`)
+	api.request(t, "POST", "/api/workspaces/"+workspace+"/executions", `{"command":"touch resumed","cwd":"/workspace","timeout_seconds":5}`)
 	close(finishDownload)
 	fixtureWait(t, ctx, "verified release staged while the tracked child is still active", func() bool {
 		status := mapValue(observation()["observation"])

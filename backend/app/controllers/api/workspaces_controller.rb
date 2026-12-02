@@ -292,8 +292,14 @@ module Api
       execution = RemoteAgentRuntime.submit!(placement, **payload.slice("command", "argv", "cwd", "env", "stdin", "pty", "interactive", "timeout_seconds", "secret_env").symbolize_keys)
       observe_remote_execution!(execution)
       render json: execution_json(execution), status: :created
-    rescue RemoteAgentRuntime::Invalid
-      render_runner_error(WorkspaceRunnerClient::Unavailable.new("Invalid invocation or Remote Agent execution capacity reached", code: "invalid_invocation"))
+    rescue RemoteAgentRuntime::InvalidCwd => e
+      render_runner_error(WorkspaceRunnerClient::Unavailable.new(e.message, code: "path_invalid"))
+    rescue RemoteAgentRuntime::WorkspaceNotReady => e
+      render_runner_error(WorkspaceRunnerClient::Unavailable.new(e.message, code: "workspace_not_ready"))
+    rescue RemoteAgentRuntime::CapacityExceeded => e
+      render_runner_error(WorkspaceRunnerClient::Unavailable.new(e.message, code: "execution_capacity_exceeded"))
+    rescue RemoteAgentRuntime::Invalid => e
+      render_runner_error(WorkspaceRunnerClient::Unavailable.new(e.message, code: "invalid_invocation"))
     rescue RemoteAgentRuntime::Unauthorized
       render_runner_error(WorkspaceRunnerClient::Unavailable.new("Remote Workspace target is offline", code: "workspace_unavailable"))
     rescue WorkspaceRunnerClient::Unavailable => e

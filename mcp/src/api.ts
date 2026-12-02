@@ -10,6 +10,7 @@ export type ApiErrorCode =
   | "workspace_not_ready"
   | "execution_not_found"
   | "execution_not_running"
+  | "execution_capacity_exceeded"
   | "invalid_cursor"
   | "invalid_range"
   | "not_text"
@@ -172,7 +173,8 @@ export class LaterBenderApi {
             : response.status === 409 &&
                 error?.code === "context_selection_required"
               ? "context_selection_required"
-              : response.status === 422 && typeof error?.code === "string"
+              : (response.status === 422 || response.status === 503) &&
+                  typeof error?.code === "string"
                 ? error.code
                 : response.status === 422
                   ? "validation_failed"

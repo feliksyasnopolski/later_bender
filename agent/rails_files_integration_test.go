@@ -80,7 +80,7 @@ raise "Unexpected fixture File identity" unless file.ref == "FL-F1"
 	placement := fixtureEval(t, fixture, `puts JSON.generate(key: RemoteWorkspacePlacement.sole.reporting_key)`)
 	dir := filepath.Join(state, "v2", "workspaces", stringValue(placement["key"]))
 	apiPath := "/api/workspaces/" + ref
-	credentialProof := api.request(t, http.MethodPost, apiPath+"/executions", `{"command":"test \"$LB_FIXTURE_ENV\" = binding-\"value\" && test \"$LB_RUN_SECRET\" = execution-\"value\" && test \"$(cat root/fixture)\" = file-\"value\" && printf credential-ok","secret_env":{"LB_RUN_SECRET":"execution-value"}}`)
+	credentialProof := api.request(t, http.MethodPost, apiPath+"/executions", `{"command":"test \"$LB_FIXTURE_ENV\" = binding-\"value\" && test \"$LB_RUN_SECRET\" = execution-\"value\" && test \"$(cat root/fixture)\" = file-\"value\" && printf credential-ok","cwd":"/workspace","secret_env":{"LB_RUN_SECRET":"execution-value"}}`)
 	if mapValue(credentialProof["stdout"])["data"] != "credential-ok" || credentialProof["exit_code"] != float64(0) {
 		t.Fatal("existing credential bindings or secret_env were not available to the process")
 	}

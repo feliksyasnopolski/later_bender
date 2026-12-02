@@ -1,6 +1,9 @@
 class RemoteAgentRuntime
   class Unauthorized < StandardError; end
   class Invalid < StandardError; end
+  class InvalidCwd < Invalid; end
+  class WorkspaceNotReady < Invalid; end
+  class CapacityExceeded < StandardError; end
 
   ADMISSION_WINDOW = 20.seconds
   OBSERVATION_WINDOW = 15.seconds
@@ -14,42 +17,57 @@ class RemoteAgentRuntime
   REPORT_KEYS = %w[type generation report_id execution_id placement_id start_command_id spec_hash revision event].freeze
   RECEIPT_KEYS = %w[type generation execution_id command_id placement_id spec_hash receipt_id].freeze
   INPUT_ACK_KEYS = %w[type generation input_id input_sequence execution_id command_id placement_id spec_hash receipt_id bytes_written complete].freeze
-  NO_START_REASONS = { "not_started" => %w[lease_expired authority_lost cancelled], "failed_to_start" => %w[spawn_failed capture_open_failed invalid_cwd credentials_unavailable], "unknown" => %w[agent_restarted wait_unconfirmed] }.freeze
+  START_FAILURES = {
+    "invalid_cwd" => [ "path_invalid", "Native working directory could not be opened" ],
+    "cwd_not_found" => [ "path_not_found", "Native working directory does not exist" ],
+    "cwd_permission_denied" => [ "path_invalid", "Permission denied opening native working directory" ],
+    "cwd_not_traversable" => [ "path_invalid", "A component of the native working directory is not a traversable directory" ],
+    "workspace_metadata_unavailable" => [ "workspace_unavailable", "Native Workspace metadata could not be read" ],
+    "spawn_failed" => [ "execution_start_failed", "Native process could not be spawned" ],
+    "capture_open_failed" => [ "execution_start_failed", "Native process I/O could not be opened" ],
+    "credentials_unavailable" => [ "execution_start_failed", "Native execution credentials could not be loaded" ]
+  }.freeze
+  NO_START_REASONS = { "not_started" => %w[lease_expired authority_lost cancelled], "failed_to_start" => START_FAILURES.keys.freeze, "unknown" => %w[agent_restarted wait_unconfirmed] }.freeze
   FINISHED_FIELDS = %w[exit_code finished_at output].freeze
   STOP_STATES = { "timeout" => "timed_out", "cancelled" => "cancelled", "agent_shutdown" => "exited" }.freeze
   STOPPED_STATES = %w[not_started failed_to_start exited timed_out cancelled].freeze
   NATIVE_CAPABILITIES = { "process_control" => "process_group", "pty" => true, "https_workspace_files" => true,
     "isolation" => "none", "hardware_access" => "host" }.freeze
 
-  def self.submit!(placement, command: nil, argv: nil, cwd: "/workspace", env: {}, stdin: nil, pty: false, interactive: false, timeout_seconds: nil, secret_env: nil)
-    secret_env ||= {}
-    raise Invalid unless secret_env.is_a?(Hash) && secret_env.all? { |key, value| key.to_s.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) && valid_text?(value) }
+  def self.submit!(placement, command: nil, argv: nil, cwd: nil, env: {}, stdin: nil, pty: false, interactive: false, timeout_seconds: nil, secret_env: nil)
+    secret_env = {} if secret_env.nil?
+    raise Invalid, "secret_env must map environment variable names to UTF-8 strings without NUL bytes" unless secret_env.is_a?(Hash) && secret_env.all? { |key, value| key.to_s.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) && valid_text?(value) }
     invocation = invocation!(command, argv)
-    raise Invalid unless valid_text?(cwd) && env.is_a?(Hash) && env.all? { |key, value| valid_text?(key) && !key.empty? && !key.include?("=") && valid_text?(value) }
-    raise Invalid unless [ true, false ].include?(pty) && [ true, false ].include?(interactive)
-    raise Invalid unless stdin.nil? || valid_text?(stdin, allow_nul: true)
-    raise Invalid unless timeout_seconds.nil? || ((timeout_seconds.is_a?(Integer) || timeout_seconds.is_a?(Float)) && timeout_seconds.between?(0.001, 3600))
+    cwd = nil if cwd == ""
+    raise Invalid, "env must map non-empty names without '=' to UTF-8 strings without NUL bytes" unless env.is_a?(Hash) && env.all? { |key, value| valid_text?(key) && !key.empty? && !key.include?("=") && valid_text?(value) }
+    raise Invalid, "pty must be a boolean" unless [ true, false ].include?(pty)
+    raise Invalid, "interactive must be a boolean" unless [ true, false ].include?(interactive)
+    raise Invalid, "stdin must be a UTF-8 string" unless stdin.nil? || valid_text?(stdin, allow_nul: true)
+    raise Invalid, "timeout_seconds must be between 0.001 and 3600" unless timeout_seconds.nil? || ((timeout_seconds.is_a?(Integer) || timeout_seconds.is_a?(Float)) && timeout_seconds.between?(0.001, 3600))
 
     agent = placement.remote_agent
     agent.with_lock do
       require_enabled!(agent)
       placement.reload
       workspace = placement.workspace
-      raise Invalid unless ready_placement?(placement, agent) && valid_cwd?(cwd, placement.spec["resource_path"])
+      raise WorkspaceNotReady, "Workspace is not ready" unless ready_placement?(placement, agent)
+      validate_cwd!(cwd, placement.spec["resource_path"])
 
       secret_env_names = secret_env.keys.map(&:to_s).sort
       credentials = workspace.credential_bindings.any? { |binding| binding["kind"] == "env" }
       spec_json = JSON.generate({ invocation:, cwd:, env:, stdin:, pty:, interactive:, timeout_seconds:,
         workspace_ref: workspace.ref, credentials:, secret_env_names: }.compact)
-      raise Invalid if spec_json.bytesize > MAX_SPEC_BYTES
+      raise Invalid, "Native execution spec exceeds #{MAX_SPEC_BYTES} bytes" if spec_json.bytesize > MAX_SPEC_BYTES
 
       active = executions_for(agent).where(state: %w[queued running])
-      raise Invalid if active.where("workspace_executions.state = 'running' OR v2_admit_before > ?", Time.current).count >= MAX_ACTIVE
+      if active.where("workspace_executions.state = 'running' OR v2_admit_before > ?", Time.current).count >= MAX_ACTIVE
+        raise CapacityExceeded, "Remote Agent has reached its limit of #{MAX_ACTIVE} queued or running executions"
+      end
 
       workspace.with_lock do
         ref = "WSE-#{SecureRandom.hex(12)}"
         execution = workspace.workspace_executions.create!(ref:, sequence: workspace.workspace_executions.maximum(:sequence).to_i + 1,
-          state: "queued", invocation:, cwd:, env:, remote_spec: { "spec_json" => spec_json }, requested_timeout_seconds: timeout_seconds,
+          state: "queued", invocation:, cwd: cwd.to_s, env:, remote_spec: { "spec_json" => spec_json }, requested_timeout_seconds: timeout_seconds,
           secret_env_names:, secret_env_snapshot: JSON.generate(secret_env),
           spec_hash: Digest::SHA256.hexdigest(spec_json), remote_operation_id: "WSOP-#{SecureRandom.hex(16)}",
           v2_admit_before: ADMISSION_WINDOW.from_now, stdout_handle: "#{ref}:stdout", stderr_handle: "#{ref}:stderr")
@@ -60,14 +78,16 @@ class RemoteAgentRuntime
   end
 
   def self.invocation!(command, argv)
-    raise Invalid unless command.nil? ^ argv.nil?
+    raise Invalid, "Exactly one of command or argv is required" unless command.nil? ^ argv.nil?
 
-    if command
-      raise Invalid unless valid_text?(command)
+    unless command.nil?
+      raise Invalid, "command must be a UTF-8 string without NUL bytes" unless valid_text?(command)
 
       { "kind" => "shell", "command" => command }
     else
-      raise Invalid unless argv.is_a?(Array) && argv.size.between?(1, 64) && argv.all? { |arg| valid_text?(arg) } && !argv.first.empty?
+      unless argv.is_a?(Array) && argv.size.between?(1, 64) && argv.all? { |arg| valid_text?(arg) } && !argv.first.empty?
+        raise Invalid, "argv must contain 1 to 64 UTF-8 strings without NUL bytes and start with a non-empty executable"
+      end
 
       { "kind" => "argv", "argv" => argv }
     end
@@ -77,12 +97,21 @@ class RemoteAgentRuntime
     value.is_a?(String) && (value.ascii_only? || (value.encoding == Encoding::UTF_8 && value.valid_encoding?)) && (allow_nul || !value.include?("\0"))
   end
 
-  def self.valid_cwd?(cwd, resource_path)
-    return true if cwd == "/workspace"
-    return true if resource_path.present? && Pathname.new(cwd).absolute? && !cwd.start_with?("/workspace/")
+  def self.validate_cwd!(cwd, resource_path)
+    return if cwd.nil?
 
-    relative = Pathname.new(cwd.delete_prefix("/workspace/")).cleanpath.to_s
-    relative != ".." && !relative.start_with?("/", "../")
+    raise InvalidCwd, "cwd must be a UTF-8 path without NUL bytes" unless valid_text?(cwd)
+    return if cwd == "/workspace"
+
+    relative = cwd.delete_prefix("/workspace/")
+    if relative == cwd && Pathname.new(cwd).absolute?
+      return if resource_path.present?
+
+      raise InvalidCwd, "An absolute host cwd requires a native Workspace with a resource_path binding"
+    end
+
+    clean = Pathname.new(relative).cleanpath.to_s
+    raise InvalidCwd, "cwd must stay within the Workspace root when using a Workspace-relative path" if clean == ".." || clean.start_with?("/", "../")
   end
 
   def self.cancel!(execution)
@@ -562,12 +591,11 @@ class RemoteAgentRuntime
       raise Invalid unless fields == [ "reason" ] && allowed.include?(execution.state) && NO_START_REASONS.fetch(event, []).include?(report["reason"])
       raise Invalid if report["reason"] == "cancelled" && !execution.cancel_operation_id?
 
-      failure = if event == "failed_to_start"
-        { error_code: "execution_start_failed", failure_stage: report["reason"], error_message: "Native execution could not start" }
-      else
-        {}
+      if event == "failed_to_start"
+        code, message = START_FAILURES.fetch(report["reason"])
+        execution.assign_attributes(error_code: code, failure_stage: report["reason"], error_message: message)
       end
-      execution.update!(state: event, **failure)
+      execution.update!(state: event)
     end
   end
 
@@ -601,6 +629,6 @@ class RemoteAgentRuntime
 
   private_class_method :observation_for, :admission_for, :check_generation!, :assigned_execution!,
     :require_enabled!, :ready_placement?, :executions_for, :cancellation_frames, :apply_report!, :parse_time, :valid_output?, :append_event!,
-    :invocation!, :valid_text?, :valid_cwd?, :accepts_input?, :current_inputs!, :settle_input!, :input_frames,
+    :invocation!, :valid_text?, :accepts_input?, :current_inputs!, :settle_input!, :input_frames,
     :cleanup_eligible, :confirm_cleanup!
 end

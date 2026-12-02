@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const v2OutputLimit = 1024 * 1024
@@ -183,13 +185,16 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan s
 	}
 	prepared, err := j.preparedWorkspace(command.PlacementID)
 	if err != nil {
-		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "invalid_cwd"})
+		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "workspace_metadata_unavailable"})
 	}
 	workspace, cwd, err := j.executionCwd(command.PlacementID, prepared.ResourcePath, spec.Cwd)
 	if err != nil {
-		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "invalid_cwd"})
+		return j.append(ref, v2Report{Event: "failed_to_start", Reason: v2CwdFailureReason(err)})
 	}
 	defer cwd.Close()
+	if err := unix.Faccessat(int(cwd.Fd()), ".", unix.X_OK, unix.AT_EACCESS); err != nil {
+		return j.append(ref, v2Report{Event: "failed_to_start", Reason: v2CwdFailureReason(err)})
+	}
 	if spec.Credentials || len(spec.SecretEnvNames) > 0 {
 		if err := spec.loadCredentials(offer.socket, j.client, ref); err != nil {
 			if offer.socket.Err() != nil || ctx.Err() != nil {
@@ -283,11 +288,16 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan s
 
 func (j *v2Journal) executionCwd(placement, resourcePath, cwd string) (string, *os.File, error) {
 	if resourcePath == "" {
-		relative, err := v2RelativeCwd(cwd)
+		workspace, err := filepath.Abs(filepath.Join(j.root, "workspaces", placement))
 		if err != nil {
 			return "", nil, err
 		}
-		workspace, err := filepath.Abs(filepath.Join(j.root, "workspaces", placement))
+		if cwd == "" {
+			// Use the execution account's baseline HOME, before per-command overrides.
+			pinned, err := openV2HostCwd(j.loginEnvironment["HOME"])
+			return workspace, pinned, err
+		}
+		relative, err := v2RelativeCwd(cwd)
 		if err != nil {
 			return "", nil, err
 		}
@@ -304,12 +314,32 @@ func (j *v2Journal) executionCwd(placement, resourcePath, cwd string) (string, *
 		}
 		path = filepath.Join(resourcePath, relative)
 	}
+	pinned, err := openV2HostCwd(path)
+	return resourcePath, pinned, err
+}
+
+func openV2HostCwd(path string) (*os.File, error) {
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("native working directory must be absolute")
+	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
-	pinned, err := openPinnedCwd("/", strings.TrimPrefix(resolved, "/"), 0)
-	return resourcePath, pinned, err
+	return openPinnedCwd("/", strings.TrimPrefix(resolved, "/"), 0)
+}
+
+func v2CwdFailureReason(err error) string {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "cwd_not_found"
+	case errors.Is(err, os.ErrPermission):
+		return "cwd_permission_denied"
+	case errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ELOOP):
+		return "cwd_not_traversable"
+	default:
+		return "invalid_cwd"
+	}
 }
 
 func (spec *v2ExecutionSpec) loadCredentials(ctx context.Context, client *Client, execution string) error {

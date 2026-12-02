@@ -96,17 +96,28 @@ module Api
       payload = request_payload
       workspace = current_user.workspaces.find_by_public_ref(payload.fetch("workspace"))
       raise ActiveRecord::RecordNotFound unless workspace && workspace.state == "ready"
+      placement = workspace.remote_workspace_placement
+      requested_cwd = payload["cwd"]
+      requested_cwd = nil if requested_cwd == ""
+      native = placement&.executor == "native"
+      if native
+        RemoteAgentRuntime.validate_cwd!(requested_cwd, placement.spec["resource_path"])
+      elsif !requested_cwd.nil? && !requested_cwd.is_a?(String)
+        raise ArgumentError, "cwd must be a string"
+      end
 
       selected_context = nil
       cwd = nil
       with_context_for_request(payload["context_id"], conversation_key: payload["conversation_key"]) do |context|
-        cwd = payload["cwd"].presence || (context.execution_workspace_ref == workspace.ref ? context.execution_cwd : nil) || workspace.workspace_root
-        raise ArgumentError, "cwd must be a non-empty path" unless cwd.is_a?(String) && cwd.present?
         changed = context.execution_workspace_ref != workspace.ref
+        cwd = requested_cwd || (context.execution_cwd unless changed)
+        cwd ||= workspace.workspace_root unless native
         context.update!(execution_workspace_ref: workspace.ref, execution_cwd: cwd, foreground_execution_ref: changed ? nil : context.foreground_execution_ref)
         selected_context = context
       end
-      render json: context_json(selected_context).merge(workspace: { ref: workspace.ref, target: workspace.remote_workspace_placement&.remote_agent&.ref || "hosted", executor: workspace.remote_workspace_placement&.executor, cwd: cwd })
+      render json: context_json(selected_context).merge(workspace: { ref: workspace.ref, target: placement&.remote_agent&.ref || "hosted", executor: placement&.executor, cwd: cwd })
+    rescue RemoteAgentRuntime::InvalidCwd => e
+      render json: { error: { code: "path_invalid", message: e.message } }, status: :unprocessable_content
     rescue KeyError, ArgumentError => e
       render json: { error: { code: "validation_failed", message: e.message } }, status: :unprocessable_content
     end

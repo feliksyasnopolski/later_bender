@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { LaterBenderApi } from "../src/api.js";
 import { registerWorkspaceTools, workspaceToolNames } from "../src/workspace.js";
 
 function tools() {
@@ -419,10 +420,16 @@ test("stateful execution selection and PTY input work through MCP Client tools/c
   const calls: Array<[string, unknown]> = [];
   let context: any = { context: { execution: { workspace: null, cwd: null, foreground: null } } };
   const api = {
-    createWorkspace: async (payload: any) => { calls.push(["createWorkspace", payload]); return { ref: "WS-9" }; },
+    createWorkspace: async (payload: any) => { calls.push(["createWorkspace", payload]); return { ref: "WS-9", executor: "native" }; },
+    getWorkspace: async () => ({ ref: "WS-9", executor: "native" }),
     selectExecutionContext: async (payload: any) => { calls.push(["selectExecutionContext", payload]); context = { context: { execution: { workspace: payload.workspace, cwd: payload.cwd, foreground: null } }, workspace: { ref: payload.workspace, cwd: payload.cwd } }; return context; },
     getWorkContext: async () => context,
-    executeWorkspace: async (payload: any) => { calls.push(["executeWorkspace", payload]); if (payload.argv?.[0] === "test" && payload.argv?.[2] === "/definitely/missing") return { ref: "WSE-probe-failed", state: "exited", exit_code: 1 }; if (payload.argv?.[0] === "test") return { ref: "WSE-probe", state: "exited", exit_code: 0 }; return { ref: "WSE-9", state: "running", workspace: payload.workspace, sequence: 1, invocation: { kind: "shell", command: payload.command }, cwd: payload.cwd, env: {}, secret_env_names: [], started_at: "2026-01-01T00:00:00Z", finished_at: null, exit_code: null, terminating_signal: null, requested_timeout_seconds: null, stdout: { format: "text", data: "", total_byte_size: 0, inline_complete: false, next_cursor: "0" }, stderr: { format: "text", data: "", total_byte_size: 0, inline_complete: false, next_cursor: "0" } }; },
+    executeWorkspace: async (payload: any) => {
+      calls.push(["executeWorkspace", payload]);
+      if (payload.cwd === "missing") return { ref: "WSE-probe-failed", state: "failed_to_start", failure: { code: "path_not_found", stage: "cwd_not_found", message: "Native working directory does not exist" } };
+      if (payload.argv?.[0] === "/bin/sh") return { ref: "WSE-probe", state: "exited", exit_code: 0 };
+      return { ref: "WSE-9", state: "running", workspace: payload.workspace, sequence: 1, invocation: { kind: "shell", command: payload.command }, cwd: payload.cwd, env: {}, secret_env_names: [], started_at: "2026-01-01T00:00:00Z", finished_at: null, exit_code: null, terminating_signal: null, requested_timeout_seconds: null, stdout: { format: "text", data: "", total_byte_size: 0, inline_complete: false, next_cursor: "0" }, stderr: { format: "text", data: "", total_byte_size: 0, inline_complete: false, next_cursor: "0" } };
+    },
     selectForegroundExecution: async (ref: string) => { calls.push(["selectForegroundExecution", ref]); context.context.execution.foreground = ref; return context; },
     sendWorkspaceExecutionInput: async (ref: string, data: string) => { calls.push(["sendWorkspaceExecutionInput", { ref, data }]); return { execution: ref, bytes_written: data.length }; },
     workspaceAction: async (ref: string, action: string, payload: any) => { calls.push(["workspaceAction", { ref, action, payload }]); return { events: [{ sequence: 4, kind: "execution", execution: "WSE-old", state: "running", workspace: ref }, { sequence: 5, kind: "file", ref: "F-1", workspace: ref }, { sequence: 6, kind: "execution", execution: "WSE-old", state: "exited", exit_code: 0, workspace: ref }, { sequence: 7, kind: "execution", execution: "WSE-current", state: "running", workspace: ref }] }; },
@@ -433,15 +440,15 @@ test("stateful execution selection and PTY input work through MCP Client tools/c
   await server.connect(serverTransport);
   await client.connect(clientTransport);
 
-  const selected = await client.callTool({ name: "execution_select", arguments: { context_id: 42, target: "RA-1", executor: "native", resource_path: "/Users/felix/rails/later_bender", cwd: "/Users/felix/rails/later_bender" } });
+  const selected = await client.callTool({ name: "execution_select", arguments: { context_id: 42, target: "RA-1", executor: "native", resource_path: "/Users/felix/rails/later_bender", cwd: "src" } });
   assert.equal(selected.isError, undefined);
   assert.deepEqual(calls[0], ["createWorkspace", { label: undefined, target: "RA-1", executor: "native", resource_path: "/Users/felix/rails/later_bender", ttl_seconds: undefined }]);
-  assert.deepEqual(calls[1], ["executeWorkspace", { workspace: "WS-9", argv: ["test", "-d", "/Users/felix/rails/later_bender"], timeout_seconds: 10 }]);
-  assert.deepEqual(calls[2], ["selectExecutionContext", { workspace: "WS-9", context_id: 42, cwd: "/Users/felix/rails/later_bender" }]);
+  assert.deepEqual(calls[1], ["executeWorkspace", { workspace: "WS-9", cwd: "src", argv: ["/bin/sh", "-c", ":"], timeout_seconds: 10 }]);
+  assert.deepEqual(calls[2], ["selectExecutionContext", { workspace: "WS-9", context_id: 42, cwd: "src" }]);
 
   const started = await client.callTool({ name: "exec_workspace", arguments: { context_id: 42, command: "python3 -i", pty: true } });
   assert.equal(started.isError, undefined);
-  assert.deepEqual(calls[3], ["executeWorkspace", { command: "python3 -i", pty: true, workspace: "WS-9", cwd: "/Users/felix/rails/later_bender" }]);
+  assert.deepEqual(calls[3], ["executeWorkspace", { command: "python3 -i", pty: true, workspace: "WS-9", cwd: "src" }]);
   assert.deepEqual(calls[4], ["selectForegroundExecution", "WSE-9"]);
   const sent = await client.callTool({ name: "send_workspace_execution_input", arguments: { context_id: 42, data: "print(1 + 1)" + String.fromCharCode(10) } });
   assert.equal(sent.isError, undefined, JSON.stringify(sent));
@@ -453,12 +460,69 @@ test("stateful execution selection and PTY input work through MCP Client tools/c
   const switched = await client.callTool({ name: "session_select", arguments: { context_id: 42, ref: "WSE-old" } });
   assert.equal(switched.isError, undefined, JSON.stringify(switched));
   assert.deepEqual(calls[7], ["selectForegroundExecution", "WSE-old"]);
-  const invalidSelection = await client.callTool({ name: "execution_select", arguments: { context_id: 42, workspace: "WS-9", cwd: "/definitely/missing" } });
+  const invalidSelection = await client.callTool({ name: "execution_select", arguments: { context_id: 42, workspace: "WS-9", cwd: "missing" } });
   assert.equal(invalidSelection.isError, true);
-  assert.ok(JSON.stringify(invalidSelection).includes("Cannot select working directory"));
-  assert.ok(JSON.stringify(invalidSelection).includes("does not exist or is not accessible"));
+  assert.deepEqual(invalidSelection.content, [{ type: "text", text: JSON.stringify({ error: { code: "path_not_found", message: "Native working directory does not exist" } }) }]);
   assert.equal(calls.filter(([name]) => name === "selectExecutionContext").length, 1);
-  assert.equal(context.context.execution.cwd, "/Users/felix/rails/later_bender");
+  assert.equal(context.context.execution.cwd, "src");
+  await client.close();
+  await server.close();
+});
+
+test("native execution selection keeps resource_path out of cwd and forwards precise backend errors", async () => {
+  const server = new McpServer({ name: "test", version: "1" });
+  const requests: Array<[string, unknown]> = [];
+  let context = { id: 42, execution: { workspace: null as string | null, cwd: null } };
+  const api = new LaterBenderApi("https://example.test", "test", async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    requests.push([path, body]);
+    switch (path) {
+      case "/api/work-context": return Response.json({ context });
+      case "/api/workspaces": return Response.json({ ref: "WS-1", executor: "native", state: "ready" }, { status: 201 });
+      case "/api/work-context/execution":
+        context = { ...context, execution: { workspace: body.workspace, cwd: null } };
+        return Response.json({ context });
+      case "/api/workspaces/WS-1/executions": {
+        if (body.cwd) return Response.json({ error: { code: "path_invalid", message: "cwd escapes the Workspace root" } }, { status: 422 });
+        if (body.argv[0] === "full") return Response.json({ error: { code: "execution_capacity_exceeded", message: "Remote Agent execution limit reached" } }, { status: 503 });
+        const stdout = { format: "text", data: "/srv/repo\n", total_byte_size: 10, inline_complete: true, next_cursor: null };
+        return Response.json({ ref: "WSE-1", workspace: "WS-1", sequence: 1, state: "exited", invocation: { kind: "argv", argv: body.argv }, cwd: "", env: {}, secret_env_names: [], started_at: null, finished_at: null, exit_code: 0, terminating_signal: null, requested_timeout_seconds: null, stdout, stderr: { ...stdout, data: "", total_byte_size: 0 } }, { status: 201 });
+      }
+      default: throw new Error(`Unexpected API request: ${path}`);
+    }
+  });
+  registerWorkspaceTools(server, api);
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test-client", version: "1" });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  const selected = await client.callTool({ name: "execution_select", arguments: { context_id: 42, target: "RA-1", executor: "native", resource_path: "/srv/repo" } });
+  assert.equal(selected.isError, undefined);
+  const current = await client.callTool({ name: "execution_current", arguments: { context_id: 42 } });
+  assert.deepEqual(current.structuredContent, { context });
+  assert.deepEqual(requests.slice(1, 3), [
+    ["/api/workspaces", { target: "RA-1", executor: "native", resource_path: "/srv/repo" }],
+    ["/api/work-context/execution", { workspace: "WS-1", context_id: 42 }],
+  ]);
+  const executed = await client.callTool({ name: "exec_workspace", arguments: { context_id: 42, argv: ["pwd"] } });
+  assert.equal(executed.isError, undefined, JSON.stringify(executed));
+  assert.equal((executed.structuredContent?.execution as any).exit_code, 0);
+  assert.deepEqual(requests.at(-1), ["/api/workspaces/WS-1/executions", { argv: ["pwd"] }]);
+
+  const replayed = await client.callTool({ name: "exec_workspace", arguments: { ...context.execution, argv: ["pwd"] } });
+  assert.equal(replayed.isError, undefined, JSON.stringify(replayed));
+  assert.deepEqual(requests.at(-1), ["/api/workspaces/WS-1/executions", { argv: ["pwd"] }]);
+
+  for (const [args, code, message] of [
+    [{ argv: ["pwd"], cwd: "../outside" }, "path_invalid", "cwd escapes the Workspace root"],
+    [{ argv: ["full"] }, "execution_capacity_exceeded", "Remote Agent execution limit reached"],
+  ] as const) {
+    const result = await client.callTool({ name: "exec_workspace", arguments: { context_id: 42, ...args } });
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.content, [{ type: "text", text: JSON.stringify({ error: { code, message } }) }]);
+  }
   await client.close();
   await server.close();
 });

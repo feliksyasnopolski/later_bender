@@ -241,6 +241,8 @@ RSpec.describe "Workspace execution observation", type: :request do
     workspace = Workspace.last
     post "/api/work-context", params: {}.to_json, headers: json_headers(@raw_token)
     context_id = json_body.dig("context", "id")
+    post "/api/work-context/execution", params: { context_id:, workspace: workspace.ref }.to_json, headers: json_headers(@raw_token)
+    expect(json_body.dig("context", "execution", "cwd")).to eq("/workspace")
     post "/api/work-context/execution", params: { context_id: context_id, workspace: workspace.ref, cwd: "/etc" }.to_json, headers: json_headers(@raw_token)
     assert_response :success
     assert_equal workspace.ref, json_body.dig("context", "execution", "workspace")
@@ -251,6 +253,77 @@ RSpec.describe "Workspace execution observation", type: :request do
     post "/api/work-context/execution/foreground", params: { context_id: context_id, execution: execution_ref }.to_json, headers: json_headers(@raw_token)
     assert_response :success
     assert_equal execution_ref, json_body.dig("context", "execution", "foreground")
+  end
+
+  context "with a ready native Workspace" do
+    let(:agent) do
+      @user.remote_agents.create!(name: "Native cwd", platform: "linux", architecture: "amd64", supported_executors: [ "native" ],
+        public_key: Base64.strict_encode64(Ed25519::SigningKey.generate.verify_key.to_bytes))
+    end
+    let(:journal) { SecureRandom.uuid }
+    let(:placement) { create_remote_placement(agent, state: "ready", journal_id: journal) }
+    let(:execution_path) { "/api/workspaces/#{placement.workspace.ref}/executions" }
+
+    before do
+      @session, = RemoteAgentSession.issue!(remote_agent: agent)
+      RemoteAgentRuntime.attach!(@session, journal_id: journal)
+      stub_const("Api::WorkspacesController::REMOTE_EXECUTION_OBSERVATION_WINDOW_SECONDS", 0)
+    end
+
+    it "persists the native default without substituting the host binding or /workspace" do
+      placement.update!(spec: placement.spec.merge("resource_path" => "/home/execution-user"))
+      post "/api/work-context", params: {}.to_json, headers: json_headers(@raw_token)
+      context_id = json_body.dig("context", "id")
+      post "/api/work-context/execution", params: { context_id:, workspace: placement.workspace.ref }.to_json, headers: json_headers(@raw_token)
+      expect(response).to have_http_status(:ok)
+      expect(json_body.fetch("workspace")).to include("cwd" => nil)
+      get "/api/work-context", params: { context_id: }, headers: json_headers(@raw_token)
+      workspace, cwd = json_body.dig("context", "execution").values_at("workspace", "cwd")
+      expect(workspace).to eq(placement.workspace.ref)
+      expect(cwd).to be_nil
+
+      post execution_path, params: { argv: [ "/bin/pwd" ], cwd: }.to_json, headers: json_headers(@raw_token)
+      expect(response).to have_http_status(:created)
+      spec = JSON.parse(RemoteAgentRuntime.commands(@session).sole.fetch("spec_json"))
+      expect(spec).not_to have_key("cwd")
+      expect(placement.reload.spec.fetch("resource_path")).to eq("/home/execution-user")
+
+      post "/api/work-context/execution", params: { context_id:, workspace:, cwd: "src" }.to_json, headers: json_headers(@raw_token)
+      expect(json_body.dig("context", "execution", "cwd")).to eq("src")
+      post "/api/work-context/execution", params: { context_id:, workspace: }.to_json, headers: json_headers(@raw_token)
+      expect(json_body.dig("context", "execution", "cwd")).to eq("src")
+    end
+
+    it "distinguishes invalid cwd and invocation from actual execution capacity" do
+      RemoteAgentRuntime::MAX_ACTIVE.times { RemoteAgentRuntime.submit!(placement, argv: [ "/bin/true" ]) }
+
+      post execution_path, params: { argv: [ "pwd" ], cwd: "/workspace/../unavailable" }.to_json, headers: json_headers(@raw_token)
+      expect(response).to have_http_status(:unprocessable_content)
+      expect(json_body.fetch("error")).to eq("code" => "path_invalid", "message" => "cwd must stay within the Workspace root when using a Workspace-relative path")
+
+      post execution_path, params: { command: false }.to_json, headers: json_headers(@raw_token)
+      expect(response).to have_http_status(:unprocessable_content)
+      expect(json_body.fetch("error")).to eq("code" => "invalid_invocation", "message" => "command must be a UTF-8 string without NUL bytes")
+
+      post execution_path, params: { argv: [ "pwd" ] }.to_json, headers: json_headers(@raw_token)
+      expect(response).to have_http_status(:service_unavailable)
+      expect(json_body.fetch("error")).to eq("code" => "execution_capacity_exceeded", "message" => "Remote Agent has reached its limit of #{RemoteAgentRuntime::MAX_ACTIVE} queued or running executions")
+    end
+
+    it "exposes an agent-reported missing cwd as a terminal path failure" do
+      post execution_path, params: { argv: [ "pwd" ], cwd: "missing" }.to_json, headers: json_headers(@raw_token)
+      expect(response).to have_http_status(:created)
+      command = RemoteAgentRuntime.commands(@session).sole
+      identity = command.slice("generation", "execution_id", "command_id", "placement_id", "spec_hash")
+      RemoteAgentRuntime.accept_claim(@session, identity.merge("type" => "command_receipt", "receipt_id" => SecureRandom.uuid))
+      RemoteAgentRuntime.ingest(@session, identity.except("command_id").merge("type" => "report", "event" => "failed_to_start",
+        "start_command_id" => command.fetch("command_id"), "report_id" => SecureRandom.uuid, "revision" => 1, "reason" => "cwd_not_found"))
+
+      get "/api/workspace-executions/#{command.fetch('execution_id')}", headers: json_headers(@raw_token)
+      expect(json_body).to include("state" => "failed_to_start", "failure" => {
+        "code" => "path_not_found", "stage" => "cwd_not_found", "message" => "Native working directory does not exist"
+      })
+    end
   end
 
   it "routes input to a persistent hosted execution by its public ref" do

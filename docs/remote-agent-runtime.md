@@ -32,6 +32,16 @@ endpoint; only binding references or environment names appear in normal state.
 Explicit `resource_path` selects a host directory for execution. The agent
 does not own that directory: File operations remain rooted in the managed
 Workspace directory, and cleanup does not traverse the selected host path.
+With no explicit `cwd`, native execution starts in the bound directory or,
+if unbound, the execution user's HOME. A work context represents this default
+as `cwd: null`; clients can pass `null` or omit `cwd` when they execute. Explicit relative
+paths (including the `/workspace` alias) still resolve from the managed root
+or the bound resource root. Other absolute paths are accepted when there is
+a resource binding.
+
+Upgrade Rails before updating agents that report the more specific `cwd_*`
+startup failures. Rails continues to accept `invalid_cwd` from older agents.
+
 Destroy stops new work and returns `202 Accepted` while Rails awaits evidence
 from the owning journal. A repeated request confirms cleanup once committed.
 If the journal is missing or process stop cannot be proven, cleanup stays pending.

@@ -157,7 +157,7 @@ const transcriptInvocation = invocation;
 const execCommonInput = {
   context_id: z.number().int().positive().optional(),
   workspace: opaqueRef.optional(),
-  cwd: z.string().optional(),
+  cwd: z.string().nullable().optional(),
   pty: z.boolean().optional(),
   interactive: z.boolean().optional(),
   env: z.record(z.string(), z.string()).optional(),
@@ -473,6 +473,7 @@ async function workspaceOperation(
           );
         const contextId = input.context_id ?? Number(current.context.id);
         let workspace = input.workspace as string | undefined;
+        let workspaceInfo: any;
         if (!workspace) {
           if (!input.target)
             throw new ApiError(
@@ -480,33 +481,61 @@ async function workspaceOperation(
               422,
               "Provide workspace to reuse or target to acquire an execution environment",
             );
-          const created = await api.createWorkspace({
+          const created: any = await api.createWorkspace({
             label: input.label,
             target: input.target,
             executor: input.executor,
             resource_path: input.resource_path,
             ttl_seconds: input.ttl_seconds,
           });
-          workspace = String(
-            (created as any).workspace?.ref || (created as any).ref,
-          );
+          workspaceInfo = created.workspace || created;
+          workspace = String(workspaceInfo.ref);
+          if (workspaceInfo.failure) {
+            throw new ApiError(
+              workspaceInfo.failure.code,
+              503,
+              workspaceInfo.failure.message,
+            );
+          }
         }
-        const requestedCwd = input.cwd || input.resource_path;
+        const requestedCwd = input.cwd;
         if (requestedCwd) {
+          if (!workspaceInfo) {
+            const existing: any = await api.getWorkspace(workspace);
+            workspaceInfo = existing.workspace || existing;
+          }
+          const native = workspaceInfo.executor === "native";
           const probeResult: any = await api.executeWorkspace({
             workspace,
-            argv: ["test", "-d", requestedCwd],
+            // Native cwd can be Workspace-relative even when the default is HOME.
+            ...(native
+              ? { cwd: requestedCwd, argv: ["/bin/sh", "-c", ":"] }
+              : { argv: ["test", "-d", requestedCwd] }),
             timeout_seconds: 10,
           });
-          const probe = probeResult?.execution || probeResult;
+          const probe = await waitForExecution(
+            api,
+            probeResult?.execution || probeResult,
+            DEFAULT_EXECUTION_WAIT_SECONDS,
+          );
+          if (probe?.failure) {
+            throw new ApiError(probe.failure.code, 422, probe.failure.message);
+          }
           if (probe?.state !== "exited") {
             throw new ApiError(
               "backend_unavailable",
               503,
-              `Could not validate working directory '${requestedCwd}'`,
+              `Working directory check did not exit (state: ${probe?.state ?? "unknown"})`,
             );
           }
           if (probe.exit_code !== 0) {
+            if (native || probe.exit_code !== 1) {
+              throw new ApiError(
+                "backend_unavailable",
+                503,
+                `Working directory check exited with code ${probe.exit_code}`,
+              );
+            }
             throw new ApiError(
               "path_not_found",
               422,
@@ -527,6 +556,7 @@ async function workspaceOperation(
           ...executionInput
         } = input;
         const payload = { ...executionInput };
+        if (payload.cwd === null) delete payload.cwd;
         let contextId = input.context_id as number | undefined;
         if (!payload.workspace || input.pty || input.interactive) {
           const current: any = await api.getWorkContext(contextId);
@@ -546,7 +576,7 @@ async function workspaceOperation(
                 "No execution environment selected; call execution_select first",
               );
             payload.workspace = selected.workspace;
-            if (!payload.cwd) payload.cwd = selected.cwd;
+            if (!payload.cwd && selected.cwd) payload.cwd = selected.cwd;
           }
         }
         const result: any = await api.executeWorkspace(payload);
@@ -1029,7 +1059,7 @@ export function registerWorkspaceTools(
     "execution_select",
     {
       description:
-        "Select the execution environment and working directory for this conversation's bound work context; ChatGPT resolves it from openai/session metadata. Pass context_id for an explicit override or when using a client without conversation metadata. Reuse an existing Workspace with workspace, or acquire one on target; resource_path selects an existing directory on a native Remote Agent without copying or owning that directory. Selection persists across calls. Native execution uses the agent OS user's real authority and is not a sandbox. Existing sessions remain bound to their original Workspace.",
+        "Select the execution environment and working directory for this conversation's bound work context; ChatGPT resolves it from openai/session metadata. Pass context_id for an explicit override or when using a client without conversation metadata. Reuse an existing Workspace with workspace, or acquire one on target. For a new selection, hosted Docker defaults to /workspace. Native Remote Agents return cwd: null for the default; exec_workspace accepts null or omitted cwd to use the bound resource_path, or the execution user's HOME if there is no binding. An explicit cwd is retained when reselecting the same Workspace without a cwd. Native execution uses the agent OS user's real authority and is not a sandbox. Existing sessions remain bound to their original Workspace.",
       inputSchema: {
         context_id: z.number().int().positive().optional(),
         workspace: opaqueRef.optional(),
