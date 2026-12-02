@@ -1,4 +1,4 @@
-//go:build linux || darwin
+//go:build linux || darwin || windows
 
 package main
 
@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -80,7 +79,7 @@ func openV2Journal(store Store) (*v2Journal, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockV2Journal(lock); err != nil {
 		lock.Close()
 		return nil, errors.New("v2 journal already in use")
 	}
@@ -394,11 +393,4 @@ func (j *v2Journal) write(name string, encode func(*os.File) error) error {
 	return v2SyncDir(j.root)
 }
 
-func v2SyncDir(path string) error {
-	dir, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
-}
+func v2SyncDir(path string) error { return platformV2SyncDir(path) }

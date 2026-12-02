@@ -186,7 +186,11 @@ type Advertisement struct {
 }
 
 func advertise(name string) Advertisement {
-	return Advertisement{Name: name, Platform: runtime.GOOS, Architecture: runtime.GOARCH, SupportedExecutors: []string{"native"}, Capabilities: map[string]any{"process_control": "process_group", "pty": true, "https_workspace_files": true, "isolation": "none", "hardware_access": "host"}}
+	processControl, pty := "process_group", true
+	if runtime.GOOS == "windows" {
+		processControl, pty = "taskkill_tree", false
+	}
+	return Advertisement{Name: name, Platform: runtime.GOOS, Architecture: runtime.GOARCH, SupportedExecutors: []string{"native"}, Capabilities: map[string]any{"process_control": processControl, "pty": pty, "https_workspace_files": true, "isolation": "none", "hardware_access": "host"}}
 }
 
 func enroll(ctx context.Context, c *Client, store Store, name, token string) error {
@@ -334,9 +338,6 @@ func main() {
 			log.Fatal(err)
 		}
 		return
-	}
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		log.Fatal("Remote Agent enrollment and execution require Linux or macOS")
 	}
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	server := fs.String("server", "http://127.0.0.1:3000", "Later Bender API URL")

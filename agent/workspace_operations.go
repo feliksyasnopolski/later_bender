@@ -1,4 +1,4 @@
-//go:build linux || darwin
+//go:build linux || darwin || windows
 
 package main
 
@@ -13,8 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 const workspaceOperationWindow = 8
@@ -210,20 +208,13 @@ func (j *v2Journal) prepareWorkspace(ctx context.Context, client *Client, op Ope
 	if err := os.MkdirAll(parent, 0700); err != nil {
 		return "prepare", err
 	}
-	fd, err := unix.Open(parent, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return "prepare", err
-	}
-	defer unix.Close(fd)
 	stageName := workspaceStagingName(op.Placement)
-	if err := v2RemoveWorkspaceDir(ctx, fd, stageName, 0); err != nil {
-		return "prepare", err
-	}
-	if err := unix.Mkdirat(fd, stageName, 0700); err != nil {
+	if err := createWorkspaceStage(ctx, parent, stageName); err != nil {
 		return "prepare", err
 	}
 	stage := filepath.Join(parent, stageName)
-	defer v2RemoveWorkspaceDir(context.WithoutCancel(ctx), fd, stageName, 0)
+	defer removeWorkspaceStage(context.WithoutCancel(ctx), parent, stageName)
+
 	if op.Spec["credential_files"] == true {
 		credentials, err := client.workspaceCredentials(ctx, op.Workspace, "")
 		if err != nil {
@@ -239,10 +230,10 @@ func (j *v2Journal) prepareWorkspace(ctx context.Context, client *Client, op Ope
 	if err := j.write("prepared-"+op.Placement, func(file *os.File) error { return json.NewEncoder(file).Encode(prepared) }); err != nil {
 		return "prepare", err
 	}
-	if err := unix.Renameat(fd, stageName, fd, op.Placement); err != nil {
+	if err := publishWorkspaceStage(parent, stageName, op.Placement); err != nil {
 		return "prepare", err
 	}
-	return "prepare", unix.Fsync(fd)
+	return "prepare", v2SyncDir(parent)
 }
 
 func canonicalResourcePath(path string) (string, error) {

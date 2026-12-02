@@ -1,4 +1,4 @@
-//go:build linux || darwin
+//go:build linux || darwin || windows
 
 package main
 
@@ -9,9 +9,7 @@ import (
 	"errors"
 	"io"
 	"maps"
-	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 )
 
@@ -114,7 +112,7 @@ func (j *v2Journal) outputPiece(target v2OutputTarget, cursor v2OutputCursor) (v
 	if cursor.blocked {
 		return unavailable()
 	}
-	file, err := os.OpenFile(filepath.Join(j.root, target.key.execution+"."+target.key.stream), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := openV2OutputFile(filepath.Join(j.root, target.key.execution+"."+target.key.stream))
 	if err != nil {
 		return unavailable()
 	}

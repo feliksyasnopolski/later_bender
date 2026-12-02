@@ -1,4 +1,4 @@
-//go:build !linux && !darwin
+//go:build !linux && !darwin && !windows
 
 package main
 
@@ -8,5 +8,5 @@ import (
 )
 
 func runAgent(context.Context, *Client, Store, *Identity) error {
-	return errors.New("the Remote Agent runtime requires Linux or macOS")
+	return errors.New("the Remote Agent runtime requires Linux, macOS, or Windows")
 }

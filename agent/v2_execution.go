@@ -1,4 +1,4 @@
-//go:build linux || darwin
+//go:build linux || darwin || windows
 
 package main
 
@@ -16,8 +16,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 const v2OutputLimit = 1024 * 1024
@@ -47,7 +45,7 @@ type v2Capture struct {
 func openV2Capture(path string) (*v2Capture, error) {
 	// An interrupted preflight can leave empty files. Only an unattempted
 	// claim reaches here; previously observed bytes stay intact.
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	file, err := openV2CaptureFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +190,7 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan s
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: v2CwdFailureReason(err)})
 	}
 	defer cwd.Close()
-	if err := unix.Faccessat(int(cwd.Fd()), ".", unix.X_OK, unix.AT_EACCESS); err != nil {
+	if err := checkV2Cwd(cwd); err != nil {
 		return j.append(ref, v2Report{Event: "failed_to_start", Reason: v2CwdFailureReason(err)})
 	}
 	if spec.Credentials || len(spec.SecretEnvNames) > 0 {
@@ -202,6 +200,9 @@ func (j *v2Journal) execute(ctx context.Context, offer v2Offer, stopped <-chan s
 			}
 			return j.append(ref, v2Report{Event: "failed_to_start", Reason: "credentials_unavailable"})
 		}
+	}
+	if spec.PTY && !ptySupported {
+		return j.append(ref, v2Report{Event: "failed_to_start", Reason: "pty_unsupported"})
 	}
 	cmd := spec.command(workspace, cwd, prepared.ResourcePath != "", j.loginEnvironment)
 	stdout, err := openV2Capture(filepath.Join(j.root, ref+".stdout"))
@@ -319,14 +320,7 @@ func (j *v2Journal) executionCwd(placement, resourcePath, cwd string) (string, *
 }
 
 func openV2HostCwd(path string) (*os.File, error) {
-	if !filepath.IsAbs(path) {
-		return nil, errors.New("native working directory must be absolute")
-	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return nil, err
-	}
-	return openPinnedCwd("/", strings.TrimPrefix(resolved, "/"), 0)
+	return openPlatformV2HostCwd(path)
 }
 
 func v2CwdFailureReason(err error) string {
