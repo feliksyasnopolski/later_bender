@@ -47,6 +47,22 @@ RSpec.describe "Auth API", type: :request do
     assert_response :success
   end
 
+  it "accepts revocable API bearer tokens for MCP verification" do
+    user = User.create!(username: "mcp-api-token", password: "password123")
+    token, raw = ApiToken.issue!(user: user, name: "OpenCode")
+
+    get "/api/oauth/token_info", headers: json_headers(raw)
+    assert_response :success
+    assert_equal user.id, json_body.fetch("user_id")
+    assert_equal "api-token:#{token.id}", json_body.fetch("client_id")
+    assert_equal "mcp", json_body.fetch("scope")
+    assert_operator json_body.fetch("exp"), :>, Time.current.to_i
+
+    token.revoke!
+    get "/api/oauth/token_info", headers: json_headers(raw)
+    assert_response :unauthorized
+  end
+
   it "accepts a valid Doorkeeper bearer token through the existing API" do
     user = User.create!(username: "oauth-api", password: "password123")
     application = Doorkeeper::Application.create!(name: "MCP API test", redirect_uri: "https://client.example/callback", confidential: false, scopes: "mcp")
