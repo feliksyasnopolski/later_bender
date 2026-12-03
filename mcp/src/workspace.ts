@@ -1059,7 +1059,7 @@ export function registerWorkspaceTools(
     "execution_select",
     {
       description:
-        "Select the execution environment and working directory for this conversation's bound work context; ChatGPT resolves it from openai/session metadata. Pass context_id for an explicit override or when using a client without conversation metadata. Reuse an existing Workspace with workspace, or acquire one on target. For a new selection, hosted Docker defaults to /workspace. Native Remote Agents return cwd: null for the default; exec_workspace accepts null or omitted cwd to use the bound resource_path, or the execution user's HOME if there is no binding. An explicit cwd is retained when reselecting the same Workspace without a cwd. Native execution uses the agent OS user's real authority and is not a sandbox. Existing sessions remain bound to their original Workspace.",
+        "Select the execution environment and working directory for this conversation's bound work context; supported hosts resolve it from session metadata. Pass context_id for an explicit override or when using a client without conversation metadata. Reuse an existing Workspace with workspace, or acquire one on target. For a new selection, hosted Docker defaults to /workspace. Native Remote Agents return cwd: null for the default; exec_workspace accepts null or omitted cwd to use the bound resource_path, or the execution user's HOME if there is no binding. An explicit cwd is retained when reselecting the same Workspace without a cwd. Native execution uses the agent OS user's real authority and is not a sandbox. Existing sessions remain bound to their original Workspace.",
       inputSchema: {
         context_id: z.number().int().positive().optional(),
         workspace: opaqueRef.optional(),
@@ -1079,7 +1079,7 @@ export function registerWorkspaceTools(
     "execution_current",
     {
       description:
-        "Inspect this conversation's bound work context's execution Workspace, working directory, and foreground process. ChatGPT resolves it from openai/session metadata; pass context_id for an explicit override or when using a client without conversation metadata. A new conversation starts with no binding until work_context_start or work_context_select is called.",
+        "Inspect this conversation's bound work context's execution Workspace, working directory, and foreground process. Supported hosts resolve it from session metadata; pass context_id for an explicit override or when using a client without conversation metadata. A new conversation starts with no binding until work_context_start or work_context_select is called.",
       inputSchema: { context_id: z.number().int().positive().optional() },
       outputSchema: { context: z.unknown() },
       annotations: readOnly,

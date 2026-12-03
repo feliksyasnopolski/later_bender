@@ -1680,7 +1680,7 @@ export function registerTools(server: McpServer, api: LaterBenderApi): void {
     "work_context_select",
     {
       description:
-        "Explicitly resume a work context by ID and bind it to this ChatGPT conversation. This transfers any existing conversation binding away from that context. Selecting a finished context reopens it. Other context-sensitive tools in this conversation can then omit context_id.",
+        "Explicitly resume a work context by ID and bind it to this host conversation. This transfers any existing conversation binding away from that context. Selecting a finished context reopens it. Other context-sensitive tools in this conversation can then omit context_id.",
       inputSchema: { id: z.number().int().positive() },
       outputSchema: { context: z.unknown() },
       annotations: updateAnnotations,
@@ -1691,7 +1691,7 @@ export function registerTools(server: McpServer, api: LaterBenderApi): void {
     "work_context_start",
     {
       description:
-        "Start a new independent work context and bind it to this ChatGPT conversation when openai/session metadata is available. Multiple contexts may remain active concurrently under the same OAuth client. Pass task to connect it to an existing Task; omit task for an ephemeral context. Context-sensitive tools automatically resolve the conversation's selected context. Clients without conversation metadata must use the returned context.id explicitly. This is working-state, not workflow orchestration.",
+        "Start a new independent work context and bind it to this host conversation when supported host session metadata is available. Multiple contexts may remain active concurrently under the same OAuth client. Pass task to connect it to an existing Task; omit task for an ephemeral context. Context-sensitive tools automatically resolve the conversation's selected context. Clients without conversation metadata must use the returned context.id explicitly. This is working-state, not workflow orchestration.",
       inputSchema: { task: z.string().min(1).optional() },
       outputSchema: { context: z.unknown() },
       annotations: createAnnotations,
@@ -1702,7 +1702,7 @@ export function registerTools(server: McpServer, api: LaterBenderApi): void {
     "work_context_current",
     {
       description:
-        "Return the work context bound to this ChatGPT conversation. Returns null when this conversation has no binding. Clients without ChatGPT conversation metadata cannot use implicit current-context lookup: use work_context_list, explicitly select a context, and pass context_id to context-sensitive tools. Never guess from an actor-global pointer. Do not use as a substitute for durable Tasks, Notes, or Files.",
+        "Return the work context bound to this host conversation. Returns null when this conversation has no binding. Clients without host conversation metadata cannot use implicit current-context lookup: use work_context_list, explicitly select a context, and pass context_id to context-sensitive tools. Never guess from an actor-global pointer. Do not use as a substitute for durable Tasks, Notes, or Files.",
       inputSchema: {},
       outputSchema: { context: z.unknown() },
       annotations: readAnnotations,
@@ -1713,7 +1713,7 @@ export function registerTools(server: McpServer, api: LaterBenderApi): void {
     "work_context_finish",
     {
       description:
-        "Finish this conversation's selected work context; ChatGPT resolves it from openai/session metadata. Pass context_id for an explicit override or when using a client without conversation metadata. Its history and scratchpad remain stored; work_context_select can explicitly reopen it later.",
+        "Finish this conversation's selected work context; supported hosts resolve it from session metadata. Pass context_id for an explicit override or when using a client without conversation metadata. Its history and scratchpad remain stored; work_context_select can explicitly reopen it later.",
       inputSchema: { context_id: z.number().int().positive().optional() },
       outputSchema: { context: z.unknown() },
       annotations: updateAnnotations,
@@ -1724,7 +1724,7 @@ export function registerTools(server: McpServer, api: LaterBenderApi): void {
     "work_context_attach_task",
     {
       description:
-        "Attach an existing Task to this conversation's selected work context; ChatGPT resolves it from openai/session metadata. Pass context_id for an explicit override or when using a client without conversation metadata. Use this when an initially ephemeral investigation becomes actionable work.",
+        "Attach an existing Task to this conversation's selected work context; supported hosts resolve it from session metadata. Pass context_id for an explicit override or when using a client without conversation metadata. Use this when an initially ephemeral investigation becomes actionable work.",
       inputSchema: {
         context_id: z.number().int().positive().optional(),
         task: z.string().min(1),
@@ -1739,7 +1739,7 @@ export function registerTools(server: McpServer, api: LaterBenderApi): void {
     "scratchpad_read",
     {
       description:
-        "Read the private model working state for this conversation's selected context; ChatGPT normally resolves it via openai/session metadata. Pass context_id only for an explicit override or when using a client without conversation metadata. This is private model working state, optimized for efficient continuation rather than human-facing content. It may be stale or speculative; durable Tasks, Notes, Files, and current tool results remain authoritative.",
+        "Read the private model working state for this conversation's selected context; supported hosts normally resolve it via session metadata. Pass context_id only for an explicit override or when using a client without conversation metadata. This is private model working state, optimized for efficient continuation rather than human-facing content. It may be stale or speculative; durable Tasks, Notes, Files, and current tool results remain authoritative.",
       inputSchema: { context_id: z.number().int().positive().optional() },
       outputSchema: { scratchpad: z.string() },
       annotations: readAnnotations,
@@ -1750,7 +1750,7 @@ export function registerTools(server: McpServer, api: LaterBenderApi): void {
     "scratchpad_write",
     {
       description:
-        "Replace the private model working state for this conversation's selected context as one atomic register; ChatGPT normally resolves it via openai/session metadata. Pass context_id only for an explicit override or when using a client without conversation metadata. This is private model working state ONLY, NEVER human-facing content. Optimize exclusively for efficient continuation. An empty string clears it.",
+        "Replace the private model working state for this conversation's selected context as one atomic register; supported hosts normally resolve it via session metadata. Pass context_id only for an explicit override or when using a client without conversation metadata. This is private model working state ONLY, NEVER human-facing content. Optimize exclusively for efficient continuation. An empty string clears it.",
       inputSchema: {
         context_id: z.number().int().positive().optional(),
         scratchpad: z.string(),

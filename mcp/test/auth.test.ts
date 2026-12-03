@@ -29,7 +29,7 @@ test("MCP requires bearer auth and advertises protected-resource metadata", asyn
   });
 });
 
-test("MCP passes openai/session from each request into the API client and omits the temporary probe", async () => {
+test("MCP recognizes OpenAI and Claude per-conversation metadata", async () => {
   const token = "test-token";
   const authInfo: AuthInfo = { token, clientId: "test-client", scopes: ["mcp"], expiresAt: 2_000_000_000 };
   const seen: Array<string | undefined> = [];
@@ -40,17 +40,25 @@ test("MCP passes openai/session from each request into the API client and omits 
     return new LaterBenderApi("https://example.test", receivedToken);
   };
   await withApp(async (baseUrl) => {
-    const call = (session: string | undefined, id: number) => fetch(`${baseUrl}/mcp`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18" },
-      body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/list", params: session ? { _meta: { "openai/session": session } } : {} }),
-    });
-    for (const [session, id] of [["v1/chat-A", 1], ["v1/chat-B", 2], ["v1/chat-A", 3], [undefined, 4]] as const) {
-      const response = await call(session, id);
+    const metas = [
+      { "openai/session": "v1/openai-A" },
+      { "com.anthropic/session": "v1/claude-A" },
+      { "com.anthropic/session": "v1/claude-B" },
+      { "com.anthropic/session": "v1/claude-A" },
+      { "openai/session": "v1/openai-A", "com.anthropic/session": "v1/claude-A" },
+      { "openai/session": "", "com.anthropic/session": "v1/claude-A" },
+      undefined,
+    ];
+    for (const [index, meta] of metas.entries()) {
+      const response = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: index + 1, method: "tools/list", params: meta ? { _meta: meta } : {} }),
+      });
       assert.equal(response.status, 200);
       const json = await response.json();
       assert.ok(!JSON.stringify(json).includes("__TEMP_mcp_request_diagnostic"));
     }
   }, verifier, apiFactory);
-  assert.deepEqual(seen, ["v1/chat-A", "v1/chat-B", "v1/chat-A", undefined]);
+  assert.deepEqual(seen, ["v1/openai-A", "v1/claude-A", "v1/claude-B", "v1/claude-A", "v1/openai-A", "v1/claude-A", undefined]);
 });

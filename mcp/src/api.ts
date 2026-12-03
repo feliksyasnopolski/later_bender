@@ -87,7 +87,7 @@ export class LaterBenderApi {
     throw new ApiError(
       "context_selection_required",
       409,
-      "This client supplied no ChatGPT conversation identity; pass context_id explicitly.",
+      "No host conversation identity was supplied; pass context_id explicitly.",
     );
   }
 
