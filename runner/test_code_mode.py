@@ -4,6 +4,7 @@ import base64
 import concurrent.futures
 import json
 import os
+import shlex
 import socket
 import sqlite3
 import subprocess
@@ -24,9 +25,94 @@ from code_mode_runtime import CodeMode, MAX_RETAINED_SESSIONS, MAX_SESSION_CELLS
 
 IMAGE = os.environ.get("LB_CODE_MODE_TEST_IMAGE")
 RUNNER = Path(__file__).with_name("server.py")
+EFFECT_TARGET = '''
+import json
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+class Target(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers['Content-Length']))
+        route = self.path.split('/')[1].split('?')[0]
+        with open('/workspace/shared/requests.jsonl', 'a') as log:
+            print(json.dumps([route, self.headers.get('Idempotency-Key'), self.headers.get('X-Request-ID')]), file=log)
+        if route == 'hold':
+            time.sleep(20)
+        if route == 'reset':
+            self.connection.close()
+            return
+        if route == 'redirect':
+            self.send_response(307)
+            self.send_header('Location', '/redirected')
+            self.end_headers()
+            return
+        self.send_response(201)
+        self.send_header('X-Resource-ID', '12345')
+        self.end_headers()
+        self.wfile.write(b'ok')
+
+server = ThreadingHTTPServer(('127.0.0.1', 0), Target)
+Path('/workspace/shared/target-port').write_text(str(server.server_port))
+server.serve_forever()
+'''
 
 
 class CodeModeJournalTest(unittest.TestCase):
+    def test_effect_boundary_commits_before_grant_and_before_ack(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ledger.sqlite3"
+
+            def connect():
+                db = sqlite3.connect(path)
+                db.row_factory = sqlite3.Row
+                return db
+
+            runtime = CodeMode(connect, Path(directory) / "logs", None, None, None)
+            runtime.closed.set()
+            workspace, session = "WSR-test", "alpha"
+            cell = "CELL-" + "1" * 24
+            worker = SimpleNamespace(workspace=workspace, session=session, epoch=1, pid=2, broken=False,
+                                     pending=None, retired=False)
+            grants = []
+
+            def enqueue(message):
+                with closing(connect()) as db:
+                    evidence = db.execute("SELECT * FROM code_effects WHERE id=?", (message["effect"],)).fetchone()
+                if message["type"] == "effect_grant":
+                    self.assertLessEqual(evidence["intent_at"], evidence["granted_at"])
+                    self.assertEqual("unknown", evidence["state"])
+                    self.assertIsNone(evidence["attempted_at"])
+                    grants.append(message["effect"])
+                    if message["seq"] == 1:
+                        raise OSError("transport lost after grant commit")
+                else:
+                    self.assertEqual("process_exit_observed", evidence["state"])
+                    self.assertLessEqual(evidence["attempted_at"], evidence["observed_at"])
+
+            worker.enqueue = enqueue
+            with closing(connect()) as db, db:
+                db.execute("INSERT INTO code_sessions (workspace,session,epoch) VALUES (?,?,1)", (workspace, session))
+                db.execute("""INSERT INTO code_cells (id,workspace,session,epoch,source,accepted,phase)
+                              VALUES (?,?,?,1,'',0,'started')""", (cell, workspace, session))
+            intent = {"type": "effect_intent", "id": cell, "seq": 1, "kind": "sh", "intent": {
+                "command_digest": "a" * 64, "cwd_digest": "b" * 64, "environment_digest": "c" * 64,
+                "cwd": "session", "capture": True,
+            }}
+            with self.assertRaises(OSError):
+                runtime.message(worker, intent)
+            runtime.message(worker, intent)  # No replay even if the transport is ambiguous.
+            self.assertEqual(1, len(grants))
+            runtime.message(worker, {**intent, "seq": 2})
+            event = {"id": cell, "effect": grants[1]}
+            runtime.message(worker, {**event, "type": "effect_attempt", "correlated": True})
+            runtime.message(worker, {**event, "type": "effect_observation", "state": "process_exit_observed",
+                                     "exit_code": 0, "signal": None})
+            restored = CodeMode(connect, Path(directory) / "logs", None, None, None)
+            restored.closed.set()
+            unresolved = restored.action(workspace, "effects", {"session": session})["effects"]
+            self.assertEqual(grants[:1], [effect["id"] for effect in unresolved])
+
     def test_existing_string_cursor_keeps_its_original_rendering_after_ledger_upgrade(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "ledger.sqlite3"
@@ -163,6 +249,133 @@ class CodeModeAcceptance(unittest.TestCase):
         request = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data, headers, method=method)
         with urllib.request.urlopen(request, timeout=35) as response:
             return json.load(response)
+
+    def effect_target(self, workspace):
+        command = f"python3 -u -c {shlex.quote(EFFECT_TARGET)} >/workspace/shared/target.log 2>&1 &"
+        self.value(self.submit(workspace, f"lb.sh({json.dumps(command)})", wait_seconds=3))
+        shared = Path(self.storage.name) / workspace / "workspace" / "shared"
+        port = self.until(lambda: (shared / "target-port").read_text() if (shared / "target-port").exists() else "", bool)
+        return f"http://127.0.0.1:{port}", shared
+
+    def effects(self, workspace, **options):
+        return self.action(workspace, "effects", **options)["effects"]
+
+    def test_effect_intent_committed_but_grant_fails_closed(self):
+        workspace = self.provision()
+        self.value(self.submit(workspace, "1", wait_seconds=3))
+        with closing(sqlite3.connect(Path(self.storage.name) / "runner.sqlite3")) as db, db:
+            db.execute("""CREATE TRIGGER reject_effect_grant BEFORE UPDATE OF granted_at ON code_effects
+                          BEGIN SELECT RAISE(FAIL, 'test grant failure'); END""")
+        cell = self.submit(workspace, 'await lb.sh("touch /workspace/shared/never")', wait_seconds=3)
+        self.assertEqual("lost", self.observe(workspace, cell, wait=3)["status"])
+        [effect] = self.effects(workspace, id=cell["id"], all_effects=True)
+        self.assertEqual("not_dispatched", effect["state"])
+        self.assertIsNone(effect["granted_at"])
+        self.assertFalse((Path(self.storage.name) / workspace / "workspace/shared/never").exists())
+        self.assertEqual([], self.effects(workspace, id=cell["id"]))
+
+    def test_effect_protocol_correlates_at_target_and_redacts_the_ledger(self):
+        workspace = self.provision()
+        origin, shared = self.effect_target(workspace)
+        cell = self.submit(workspace, f'''
+            const secret = ['actual', 'private', 'value'].join('-');
+            const urls = {json.dumps(origin)};
+            const opts = {{method:'POST', body:secret, headers:{{authorization:`Bearer ${{secret}}`}}}};
+            const outcomes = await Promise.all([
+                lb.fetch(urls + '/plain/' + secret + '?sig=' + secret, opts).then(r => r.text()),
+                lb.fetch(urls + '/idem', {{...opts, redirect:'error', lbEffect:{{correlation:'idempotency-key', responseIdHeader:'x-resource-id'}}}}).then(r => r.status),
+                lb.fetch(urls + '/request', {{...opts, redirect:'manual', lbEffect:{{correlation:'request-id'}}}}).then(r => r.status),
+                lb.sh('test -n ' + secret + '; printf "%s %s" "$LB_EXEC_ID" "$LB_EFFECT_ID"', {{capture:true}}).then(r => r.stdout),
+            ]);
+            outcomes
+        ''', wait_seconds=4)
+        [plain, idem, request, stdout] = self.value(cell)
+        self.assertEqual(("ok", 201, 201), (plain, idem, request))
+        shell, correlated_request, correlated_idem, unmodified = self.effects(workspace, id=cell["id"], all_effects=True)
+        self.assertEqual([cell["id"], shell["id"]], stdout.split())
+        self.assertEqual({"cell": cell["id"], "effect": shell["id"]}, shell["streams"])
+        self.assertEqual("process_exit_observed", shell["state"])
+        self.assertEqual({"exit_code": 0, "signal": None}, shell["observation"])
+        log = self.action(workspace, "log", id=cell["id"])
+        [record] = map(json.loads, base64.b64decode(log["base64"]).splitlines())
+        self.assertEqual(shell["id"], record["effect"])
+        self.assertEqual("12345", correlated_idem["observation"]["response_id"])
+        target = {name: (key, ref) for name, key, ref in map(json.loads, (shared / "requests.jsonl").read_text().splitlines())}
+        self.assertEqual({"plain": (None, None), "idem": (correlated_idem["id"], None),
+                          "request": (None, correlated_request["id"])}, target)
+        self.assertEqual([1, 1, 1, 0], [e["correlated_attempts"] for e in (shell, correlated_request, correlated_idem, unmodified)])
+        self.assertTrue(all(e["attempts"] == 1 and e["intent_at"] <= e["granted_at"] <= e["attempted_at"] <= e["observed_at"]
+                            for e in (shell, correlated_request, correlated_idem, unmodified)))
+        self.assertNotIn(b"actual-private-value", (Path(self.storage.name) / "runner.sqlite3").read_bytes())
+        self.assertEqual([], self.effects(workspace, id=cell["id"]))
+
+        redirected = self.submit(workspace, "await lb.fetch(urls + '/redirect', opts).then(r => r.status)", wait_seconds=3)
+        self.assertEqual(201, self.value(redirected))
+        [redirect] = self.effects(workspace, id=redirected["id"], all_effects=True)
+        self.assertEqual((2, 0), (redirect["attempts"], redirect["correlated_attempts"]))
+        hops = (shared / "requests.jsonl").read_text().splitlines()[-2:]
+        self.assertEqual([["redirect", None, None], ["redirected", None, None]], list(map(json.loads, hops)))
+
+        limited = self.submit(workspace, "Promise.all(Array.from({length: 9}, () => lb.fetch('data:text/plain,ok'))).then(r => r.length)", wait_seconds=3)
+        self.assertEqual(9, self.value(limited))
+        page = self.action(workspace, "effects", id=limited["id"], all_effects=True)
+        self.assertEqual(6, len(page["effects"]))
+        self.assertLess(len(json.dumps(page)), 4096)
+        rest = self.effects(workspace, id=limited["id"], all_effects=True, before=page["next_before"])
+        self.assertEqual(9, len({effect["id"] for effect in page["effects"] + rest}))
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.effects(workspace, id=cell["id"], all_effects=True, before=page["next_before"])
+        error.exception.close()
+
+    def test_effects_distinguish_pre_send_failures_timeout_cancel_and_loss(self):
+        workspace = self.provision()
+        origin, shared = self.effect_target(workspace)
+        checked = self.submit(workspace, f'''
+            const ep = {json.dumps(origin)};
+            const submit = (route, options) => lb.fetch(ep + route, {{method:'POST', body:'x', ...options}});
+            const aborted = AbortSignal.abort(new Error('do not send'));
+            await Promise.allSettled([
+                submit('/pre-abort', {{signal:aborted}}), lb.sh('bad\\0arg'),
+                submit('/unsafe', {{lbEffect:{{correlation:'idempotency-key'}}}}),
+                submit('/reset'), submit('/hold', {{signal:AbortSignal.timeout(600)}}),
+                lb.fetch('http://lb145-test.invalid/'),
+            ]).then(results => results.map(r => r.status))
+        ''', wait_seconds=5)
+        self.assertEqual(["rejected"] * 6, self.value(checked))
+        dns, timed, reset, invalid, shell, cancelled = self.effects(workspace, id=checked["id"], all_effects=True)
+        for effect, reason in [(dns, "dns_failed"), (invalid, "invalid_invocation"), (shell, "invalid_invocation"),
+                               (cancelled, "cancelled_before_call")]:
+            self.assertEqual(("not_dispatched", reason, 0), (effect["state"], effect["observation"]["reason"], effect["attempts"]))
+        for effect, reason in [(reset, "transport_error"), (timed, "timeout")]:
+            self.assertEqual(("unknown", reason, 1), (effect["state"], effect["observation"]["reason"], effect["attempts"]))
+        self.assertCountEqual(["reset", "hold"], [json.loads(line)[0] for line in (shared / "requests.jsonl").read_text().splitlines()])
+
+        cell = self.submit(workspace, "await lb.sh('exec sleep 20')")
+        self.until(lambda: self.effects(workspace, id=cell["id"]), lambda effects: effects and effects[0]["attempts"] == 1)
+        self.action(workspace, "cancel", id=cell["id"])
+        self.assertEqual("error", self.observe(workspace, cell, wait=3)["status"])
+        [interrupted] = self.effects(workspace, id=cell["id"], all_effects=True)
+        self.assertEqual(("process_exit_observed", "SIGKILL"), (interrupted["state"], interrupted["observation"]["signal"]))
+
+        lost = self.submit(workspace, "await submit('/hold', {redirect:'error', lbEffect:{correlation:'idempotency-key'}})")
+        requests = shared / "requests.jsonl"
+        at_target = self.until(lambda: list(map(json.loads, requests.read_text().splitlines())), lambda entries: len(entries) == 3)
+        # The next supervisor fences the container; make the bind mount
+        # removable by the unprivileged test runner before losing Docker exec.
+        subprocess.run(["docker", "exec", workspace, "chown", "-R", f"{os.getuid()}:{os.getgid()}", "/workspace"],
+                       timeout=15, check=True, capture_output=True)
+        self.stop_runner()
+        self.start_runner()
+        [pending] = self.effects(workspace, id=lost["id"])
+        self.assertEqual(("hold", pending["id"], None), tuple(at_target[-1]))
+        self.assertEqual("unknown", pending["state"])
+        self.assertNotIn("observation", pending)
+        self.assertEqual("lost", self.observe(workspace, lost)["status"])
+        self.assertEqual(at_target, list(map(json.loads, requests.read_text().splitlines())))
+        [report] = self.effects(workspace, reconciliation={"effect": pending["id"], "result": "confirmed_effect", "note_id": 42})
+        self.assertEqual("confirmed_effect", report["reconciliation"]["reported_result"])
+        self.assertEqual("unknown", report["state"])
+        self.assertEqual([], self.effects(workspace, id=lost["id"]))
 
     def test_projected_output_and_sdk_journal_across_an_ambiguous_callback(self):
         storage = Path(self.storage.name)

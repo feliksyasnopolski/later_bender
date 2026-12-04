@@ -15,6 +15,7 @@ from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 
 import code_mode_bridge as bridge
+from code_mode_effects import Effects, EFFECT_ID, matches
 
 
 MAX_SESSIONS = 8
@@ -125,6 +126,7 @@ class CodeMode:
         self.storage = storage
         self.storage.mkdir(mode=0o700, exist_ok=True)
         sync_directory(self.storage.parent)
+        self.effects = Effects(self.storage, sync_directory)
         self.container = container
         self.fence = fence
         self.stop_worker = stop_worker
@@ -157,6 +159,7 @@ class CodeMode:
                 state TEXT NOT NULL, result TEXT, PRIMARY KEY (cell, seq)
               );
             """)
+            self.effects.setup(db)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(code_cells)")}
             if "recover_bindings" not in columns:
                 db.execute("ALTER TABLE code_cells ADD COLUMN recover_bindings INTEGER NOT NULL DEFAULT 0")
@@ -236,6 +239,9 @@ class CodeMode:
                 if min(pid, group) < 2:
                     raise ValueError("invalid_worker_pid")
                 worker.pid, worker.group = pid, group
+                if message.get("effect_protocol") != 1:
+                    worker.failure = "interpreter_effect_protocol_mismatch"
+                    worker.broken = True
             elif kind == "start" and message["id"] == worker.pending:
                 id = worker.pending
                 started = time.time()
@@ -248,8 +254,10 @@ class CodeMode:
                 worker.pending = None
             else:
                 cell = db.execute("""
-                    SELECT * FROM code_cells WHERE workspace=? AND session=? AND epoch=? AND id=? AND phase='started'
-                """, (worker.workspace, worker.session, worker.epoch, message.get("id"))).fetchone()
+                    SELECT * FROM code_cells WHERE workspace=? AND session=? AND epoch=? AND id=?
+                    AND (phase='started' OR ?)
+                """, (worker.workspace, worker.session, worker.epoch, message.get("id"),
+                      kind in ("effect_attempt", "effect_observation"))).fetchone()
                 if not cell:
                     return
                 if kind == "result":
@@ -271,6 +279,10 @@ class CodeMode:
                     self.log(db, cell, message)
                 elif kind == "sdk":
                     self.sdk(db, worker, cell, message)
+                elif kind == "effect_intent":
+                    self.effects.intent(db, worker, cell, message)
+                elif kind in ("effect_attempt", "effect_observation"):
+                    self.effects.event(db, worker, cell, message)
             self.dispatch(db, worker)
 
     def dispatch(self, db, worker):
@@ -375,7 +387,10 @@ class CodeMode:
             raise ValueError("invalid_log_length")
         # Bounded by the worker's raw byte cap plus base64/record overhead;
         # separately cap record-heavy log streams on the host.
-        record = json.dumps({"stream": message["stream"], "base64": message["data"]}).encode() + b"\n"
+        record = {"stream": message["stream"], "base64": message["data"]}
+        if matches(EFFECT_ID, message.get("effect")):
+            record["effect"] = message["effect"]
+        record = json.dumps(record).encode() + b"\n"
         length = cell["log_bytes"]
         fits = length + len(record) <= 2 * MAX_LOG
         if cell["log_truncated"]:
@@ -540,6 +555,7 @@ class CodeMode:
                 per_session += int(same)
         with db:
             db.executemany("DELETE FROM code_sdk_calls WHERE cell=?", [(id,) for id in victims])
+            db.executemany("DELETE FROM code_effects WHERE cell=?", [(id,) for id in victims])
             db.executemany("DELETE FROM code_cells WHERE id=?", [(id,) for id in victims])
             if reclaimed:
                 db.execute("DELETE FROM code_sessions WHERE workspace=? AND session=?", (workspace, reclaimed))
@@ -714,9 +730,13 @@ class CodeMode:
         mutex = self.mutex(workspace)
         runtime_unverified = False
         with mutex, closing(self.connect()) as db:
-            if projection and (action != "submit" or not payload.get("allow_create")):
+            if action == "effects" or projection and (action != "submit" or not payload.get("allow_create")):
                 if not db.execute("SELECT 1 FROM code_sessions WHERE workspace=? AND session=?", (workspace, session)).fetchone():
                     raise ValueError("session_not_found")
+            if action == "effects":
+                if id and not db.execute("SELECT 1 FROM code_cells WHERE workspace=? AND session=? AND id=?", (workspace, session, id)).fetchone():
+                    raise ValueError("cell_not_found")
+                return self.effects.inspect(db, workspace, session, id, payload)
             if projection and action == "submit":
                 names = payload.get("sdk_names")
                 if (not bridge.configured() or not payload.get("sdk_token") or not isinstance(names, list) or not 1 <= len(names) <= 128
@@ -811,6 +831,7 @@ class CodeMode:
             for row in db.execute("SELECT id FROM code_cells WHERE workspace=? AND finished IS NULL", (workspace,)):
                 self.sdk_contexts.pop(row["id"], None)
             db.execute("DELETE FROM code_sdk_calls WHERE cell IN (SELECT id FROM code_cells WHERE workspace=?)", (workspace,))
+            db.execute("DELETE FROM code_effects WHERE cell IN (SELECT id FROM code_cells WHERE workspace=?)", (workspace,))
             db.execute("DELETE FROM code_cells WHERE workspace=?", (workspace,))
             db.execute("DELETE FROM code_sessions WHERE workspace=?", (workspace,))
         self.generations.pop(workspace, None)

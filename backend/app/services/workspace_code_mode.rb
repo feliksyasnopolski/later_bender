@@ -1,6 +1,6 @@
 # Internal entry point. The caller supplies the authenticated user.
 class WorkspaceCodeMode
-  ACTIONS = %w[submit observe cancel log reset-interpreter reset-container].freeze
+  ACTIONS = %w[submit observe cancel log effects reset-interpreter reset-container].freeze
 
   def initialize(user:, runner: WorkspaceRunnerClient.new)
     @user = user

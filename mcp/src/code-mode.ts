@@ -10,6 +10,7 @@ import { registerTools } from "./tools.js";
 
 const sessionRef = z.string().regex(/^JS-[a-f0-9]{48}$/);
 const cellRef = z.string().regex(/^CELL-[a-f0-9]{24}$/);
+const effectRef = z.string().regex(/^EFF-[a-f0-9]{24}$/);
 const observationOptions = {
   wait_s: z.number().min(0).max(45).optional(),
   max_chars: z.number().int().min(1).max(16384).optional(),
@@ -22,7 +23,7 @@ const observationOptions = {
     ),
 };
 const orientation =
-  "Use the lb prefix for tools and helpers (lb.sh, lb.fetch, etc.). lb.help() lists tools, helpers and runtime globals; await lb.help(name) gives usage and types. Bindings live until interpreter loss or reset; save irreplaceable state explicitly. Use js_wait for the latest retained cell. With diagnostics:true, follow prev for history and see loss details, source previews and SDK reconciliation. Pass next_since as since for more output. Inspect the ledger after a lost response before retrying.";
+  "Use the lb prefix for tools and helpers (lb.sh, lb.fetch, etc.). lb.help() lists tools, helpers and runtime globals; await lb.help(name) gives usage and types. Bindings live until interpreter loss or reset; save irreplaceable state explicitly. Use js_wait for the latest retained cell. With diagnostics:true, follow prev for history and see loss details, source previews and SDK reconciliation. Pass next_since as since for more output. Use js_effects to check built-in fetch and shell invocations before retrying after loss.";
 
 export function bridgeAuthorized(key: string | undefined) {
   const expected = process.env.LB_CODE_MODE_BRIDGE_KEY;
@@ -225,6 +226,38 @@ export function registerCodeModeTools(
         max_chars,
         diagnostics,
         seen_loss,
+      }),
+  );
+
+  server.registerTool(
+    "js_effects",
+    {
+      description:
+        "Inspect the durable journal of lb.fetch requests and lb.sh invocations in a retained session, optionally one cell. Defaults to unknown or in-flight effects; set all:true for other evidence. Page with next_before as before. An HTTP response or shell exit does not confirm the intended effect. Shell commands' child effects are not journaled. An optional reconciliation report records your external finding with an owned evidence Note ID; it does not change the dispatch evidence or retry anything.",
+      inputSchema: z.strictObject({
+        session: sessionRef.optional(),
+        id: cellRef.optional(),
+        all: z.boolean().optional(),
+        before: effectRef.optional(),
+        reconciliation: z
+          .strictObject({
+            effect: effectRef,
+            result: z.enum([
+              "confirmed_effect",
+              "confirmed_no_effect",
+              "inconclusive",
+            ]),
+            note_id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+          })
+          .optional(),
+      }),
+    },
+    ({ session, id, all, before, reconciliation }) =>
+      invoke("effects", session, {
+        id,
+        all_effects: all,
+        before,
+        reconciliation,
       }),
   );
 

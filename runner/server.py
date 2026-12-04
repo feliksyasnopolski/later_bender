@@ -567,7 +567,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, ensure_managed_workspace(payload.get("owner")))
             elif len(path) == 4 and path[0] == "workspaces" and path[2] == "code-mode":
                 action = path[3]
-                if action not in ("submit", "observe", "cancel", "log", "reset-interpreter", "reset-container"):
+                if action not in ("submit", "observe", "cancel", "log", "effects", "reset-interpreter", "reset-container"):
                     raise ValueError("invalid_action")
                 if not CODE_MODE or not managed_workspace(path[1]):
                     raise ValueError("workspace_not_found")

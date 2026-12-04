@@ -190,6 +190,61 @@ without changing the host CLI environment.
   the callback is lost. No call is
   automatically retried; with a lost `session:"new"` response, even its generated
   session ref may be unknown to a client without authenticated host identity.
+- Use `js_effects({session, id?})` to recover unknown or in-flight `lb.sh` and
+  `lb.fetch` effects anywhere in the retained session, including earlier
+  interpreter epochs. Pass `all:true` for pre-dispatch failures and observed
+  responses/exits, or `before:next_before` for the next page (six entries per
+  page). If you verified the outcome externally, record it with
+  `reconciliation:{effect, result, note_id}` using an owned evidence Note.
+  The latest reported finding is separate from the runner's evidence. A
+  conclusive report removes the entry from the default unknown view; use
+  `all:true` to see both. This tool neither starts a container nor retries work.
+- For an instrumented call, the runner commits intent and then commits
+  dispatch authorization before releasing the worker to call Bash or native
+  fetch. No committed authorization means the call could not dispatch.
+  Authorization alone leaves the outcome unknown: the worker might never
+  have seen the grant, or might already have made the call. A shell spawn or
+  an HTTP transport send-attempt event is recorded as **attempted**, not proof
+  of delivery. The worker waits for the runner to commit an observation before
+  returning its result or error to JavaScript. Proven local failures and
+  attributable DNS failures before send are `not_dispatched`; timeouts, resets
+  and aborts after dispatch can be `unknown`. A response records HTTP headers
+  and status evidence, not successful body consumption. HTTP responses and
+  shell exits do not prove the intended remote effect. A fetch can follow
+  redirects under normal Fetch rules; its journal counts observed attempts and
+  records the last observed HTTP status, not a separate effect ID per hop.
+  Custom dispatchers may provide less transport evidence. The journal never
+  automatically replays ambiguous work.
+- The shell command invocation was journaled; effects performed by the command
+  were not. Bash sees the cell ID as `LB_EXEC_ID` and the separate effect ID as
+  `LB_EFFECT_ID`. These cross into the child process, not into external services
+  unless the command deliberately propagates them. Shell output keeps its usual
+  capture and cell log limits; the retained log records can be tied to the
+  shell effect. Raw Node calls and transitive command effects are outside the
+  journal. This protocol guards the built-ins in ordinary use; Code Mode is
+  not a security boundary against cell code that tampers with its own process.
+- No HTTP header is added by default. For a supporting target, use
+  `lb.fetch(url, {...init, redirect:"error", lbEffect:{correlation:"request-id"}})`
+  to send the effect ID as `X-Request-ID`. Use `correlation:"idempotency-key"`
+  only when the target documents `Idempotency-Key` behavior. The caller must
+  opt in, prevent automatic redirects for the tagged request (`"error"` or
+  `"manual"`), and leave the chosen header unset. The journal distinguishes a
+  configured strategy from a matching header observed at the transport send
+  boundary. Neither proves the service honors the header. Each invocation gets
+  a fresh effect ID; calling the helper again with automatic correlation is
+  not an idempotent retry of the previous invocation. Optionally set
+  `lbEffect.responseIdHeader` to `"x-resource-id"` or `"x-request-id"` to
+  retain a nonsecret numeric or UUID response identifier from that header.
+- The effect ledger records redacted Bash argv, coarse cwd, and keyed command,
+  directory and selected environment fingerprints. For fetch, it records the
+  HTTP method class, redacted URL scheme, and a keyed request-shape fingerprint
+  (endpoint without userinfo/query/fragment, method class, body presence).
+  These fingerprints help compare intent; they cannot prove identical payloads
+  or reconstruct a command or URL. Raw headers, bodies, arbitrary shell text,
+  URL hosts/paths and exception text are excluded from the effect ledger. The
+  existing cell source, result and logs retain their usual behavior. Effects
+  share the existing cell retention window, with a limit of 128 per cell;
+  keep evidence you need beyond that window in canonical state.
 - Completed values and the last-known binding manifest commit in the same
   SQLite transaction. Plain JSON data and an explicit `undefined` marker are
   supported. Cycles, BigInt, Map/Set, Buffer, class instances, accessors and
@@ -235,3 +290,8 @@ without changing the host CLI environment.
   acknowledging the notice in one client cannot hide it from another client.
   Conversations have separate processes, but share the same user's OS and
   filesystem authority. This is not a security boundary between conversations.
+
+The effect grant protocol requires a matching runner and Code Mode image.
+The new runner refuses to start cells on workers that do not advertise the
+protocol. Existing retained cells remain readable and have no retroactive
+effect entries.

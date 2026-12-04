@@ -67,4 +67,36 @@ RSpec.describe "Managed Code Mode Workspace", type: :request do
     expect(response).to have_http_status(:ok)
     expect(json_body["loss"]).to eq(loss)
   end
+
+  it "routes effect inspection and verifies the owner of the reconciliation evidence" do
+    key = "local-bridge-key"
+    allow(ENV).to receive(:[]).and_call_original
+    allow(ENV).to receive(:[]).with("LB_CODE_MODE_BRIDGE_KEY").and_return(key)
+    owner = create(:user)
+    _, token = ApiToken.issue!(user: owner, name: "owner")
+    owner.workspaces.create!(Workspace.hosted_attributes({ "ref" => "WSR-managed" }, {}).merge(managed_code_mode: true))
+    note = create(:note, user: owner)
+    other_note = create(:note, user: create(:user))
+    session = "JS-#{'a' * 48}"
+    effect = "EFF-#{'b' * 24}"
+    headers = json_headers(token).merge("X-Code-Mode-Key" => key)
+    runner = instance_double(WorkspaceRunnerClient)
+    allow(WorkspaceRunnerClient).to receive(:new).and_return(runner)
+
+    expect(runner).to receive(:request).with(:post, "/workspaces/WSR-managed/code-mode/effects", {
+      "session" => session, "projection" => true, "all_effects" => true, "before" => effect
+    }).and_return("effects" => [])
+    post "/internal/code-mode", params: { code_mode_payload: { action: "effects", session: session, all_effects: true, before: effect } }.to_json, headers: headers
+    expect(response).to have_http_status(:ok)
+
+    report = { "effect" => effect, "result" => "inconclusive", "note_id" => note.id }
+    expect(runner).to receive(:request).with(:post, "/workspaces/WSR-managed/code-mode/effects", {
+      "session" => session, "projection" => true, "reconciliation" => report
+    }).and_return("effects" => [ { "id" => effect } ])
+    [ other_note.id, note.id ].each do |note_id|
+      payload = { action: "effects", session: session, reconciliation: report.merge("note_id" => note_id, "ignored" => "secret") }
+      post "/internal/code-mode", params: { code_mode_payload: payload }.to_json, headers: headers
+      expect(response).to have_http_status(note_id == note.id ? :ok : :not_found)
+    end
+  end
 end

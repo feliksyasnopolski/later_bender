@@ -64,7 +64,7 @@ test("Code Mode resolves only approved host metadata and keeps the granular MCP 
     const call = (token: string, name: string, args: object, meta?: object) => mcp(token, "tools/call", { name, arguments: args, _meta: meta });
     const header = (result: any) => JSON.parse(result.content[0].text);
     const tools = (await mcp("owner", "tools/list", {})).tools;
-    assert.deepEqual(tools.filter((tool: any) => tool.name.startsWith("js_")).map((tool: any) => tool.name).sort(), ["js_reset", "js_run", "js_wait"]);
+    assert.deepEqual(tools.filter((tool: any) => tool.name.startsWith("js_")).map((tool: any) => tool.name).sort(), ["js_effects", "js_reset", "js_run", "js_wait"]);
     for (const token of ["custom", "other"]) {
       assert.equal(header(await call(token, "js_run", { code: "1" }, anthropic)).error.code, "no_session_identity");
     }
@@ -98,6 +98,16 @@ test("Code Mode resolves only approved host metadata and keeps the granular MCP 
     await call("owner", "js_wait", { wait_s: 45, diagnostics: true }, anthropic);
     assert.equal(observed.at(-1)?.wait_seconds, 45);
     assert.equal(observed.length, count + 2);
+    const effect = `EFF-${"7".repeat(24)}`;
+    const cell = `CELL-${"8".repeat(24)}`;
+    const report = { effect, result: "inconclusive", note_id: 411 };
+    assert.equal(header(await call("owner", "js_effects", { id: cell, all: true, before: effect }, anthropic)).session, implicit);
+    assert.deepEqual(JSON.parse(JSON.stringify(observed.at(-1))), {
+      session: implicit, action: "effects", allow_create: false, id: cell, all_effects: true, before: effect,
+    });
+    await call("custom", "js_effects", { session: explicit, reconciliation: report });
+    assert.deepEqual(observed.at(-1)?.reconciliation, report);
+    assert.equal((await call("owner", "js_effects", { before: 12 }, anthropic)).isError, true);
 
     async function sdk(token: string, name: string, args: object, key = bridgeKey) {
       const response = await fetch(`${base}/internal/code-mode/sdk`, {

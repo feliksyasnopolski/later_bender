@@ -4,8 +4,8 @@ module Api
 
     before_action :authenticate_bridge!, prepend: true
 
-    RUNNER_VALIDATION = %w[invalid_source invalid_label invalid_timeout invalid_wait invalid_offset invalid_projection invalid_cell_id invalid_recovery invalid_loss_marker].freeze
-    RUNNER_NOT_FOUND = %w[workspace_not_found session_not_found cell_not_found].freeze
+    RUNNER_VALIDATION = %w[invalid_source invalid_label invalid_timeout invalid_wait invalid_offset invalid_projection invalid_cell_id invalid_recovery invalid_loss_marker invalid_effect_query].freeze
+    RUNNER_NOT_FOUND = %w[workspace_not_found session_not_found cell_not_found effect_not_found].freeze
     RUNNER_CAPACITY = %w[session_limit cell_limit].freeze
 
     def create
@@ -23,6 +23,16 @@ module Api
         payload["sdk_token"] = request.headers["Authorization"].split.last
         payload["conversation"] = input["conversation"]
         payload["sdk_names"] = input["sdk_names"]
+      elsif action == "effects"
+        payload.merge!(input.slice("before", "all_effects"))
+        if input.key?("reconciliation")
+          report = input["reconciliation"]
+          unless report.is_a?(Hash) && report["note_id"].is_a?(Integer) && report["note_id"].between?(1, 2**53 - 1)
+            return error_response("invalid_effect_query", "Pass an owned Note ID with the reconciliation report", 422)
+          end
+          current_user.notes.find(report["note_id"])
+          payload["reconciliation"] = report.slice("effect", "result", "note_id")
+        end
       end
       render json: WorkspaceCodeMode.new(user: current_user).call(action, payload)
     rescue WorkspaceRunnerClient::Unavailable => error
