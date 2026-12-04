@@ -11,6 +11,12 @@ import { registerTools } from "./tools.js";
 const sessionRef = z.string().regex(/^JS-[a-f0-9]{48}$/);
 const cellRef = z.string().regex(/^CELL-[a-f0-9]{24}$/);
 const effectRef = z.string().regex(/^EFF-[a-f0-9]{24}$/);
+const effectCursor = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[!-~]+$/);
+const evidenceNoteId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const observationOptions = {
   wait_s: z.number().min(0).max(45).optional(),
   max_chars: z.number().int().min(1).max(16384).optional(),
@@ -23,7 +29,7 @@ const observationOptions = {
     ),
 };
 const orientation =
-  "Use the lb prefix for tools and helpers (lb.sh, lb.fetch, etc.). lb.help() lists tools, helpers and runtime globals; await lb.help(name) gives usage and types. Bindings live until interpreter loss or reset; save irreplaceable state explicitly. Use js_wait for the latest retained cell. With diagnostics:true, follow prev for history and see loss details, source previews and SDK reconciliation. Pass next_since as since for more output. Use js_effects to check built-in fetch and shell invocations before retrying after loss.";
+  "Use the lb prefix for tools and helpers (lb.sh, lb.fetch, etc.). lb.help() lists tools, helpers and runtime globals; await lb.help(name) gives usage and types. Bindings live until interpreter loss or reset; save irreplaceable state explicitly. Use js_wait for the latest retained cell. With diagnostics:true, follow prev for history and see loss details, source previews and SDK reconciliation. Pass next_since as since for more output. Use js_effects to check built-in fetch and shell invocations before retrying after loss. The built-in effect journal allows 128 effects per cell; further attempts are refused before dispatch.";
 
 export function bridgeAuthorized(key: string | undefined) {
   const expected = process.env.LB_CODE_MODE_BRIDGE_KEY;
@@ -92,11 +98,14 @@ export function registerCodeModeTools(
     explicit: string | undefined,
     fields: Record<string, unknown>,
   ) {
-    const session =
-      explicit === "new"
+    const workspaceScope =
+      action === "effects" && fields.workspace_scope === true;
+    const session = workspaceScope
+      ? undefined
+      : explicit === "new"
         ? `JS-${randomBytes(24).toString("hex")}`
         : (explicit ?? identity?.session);
-    if (!session)
+    if (!session && !workspaceScope)
       return toolFailure(
         new ApiError(
           "no_session_identity",
@@ -135,7 +144,10 @@ export function registerCodeModeTools(
         },
         key,
       );
+      const cursorExpired =
+        action === "effects" && header.error?.code === "cursor_expired";
       return {
+        ...(cursorExpired ? { isError: true } : {}),
         content: [
           { type: "text" as const, text: JSON.stringify(header) },
           ...(first_cell && action === "submit"
@@ -233,27 +245,62 @@ export function registerCodeModeTools(
     "js_effects",
     {
       description:
-        "Inspect the durable journal of lb.fetch requests and lb.sh invocations in a retained session, optionally one cell. Defaults to unknown or in-flight effects; set all:true for other evidence. Page with next_before as before. An HTTP response or shell exit does not confirm the intended effect. Shell commands' child effects are not journaled. An optional reconciliation report records your external finding with an owned evidence Note ID; it does not change the dispatch evidence or retry anything.",
-      inputSchema: z.strictObject({
-        session: sessionRef.optional(),
-        id: cellRef.optional(),
-        all: z.boolean().optional(),
-        before: effectRef.optional(),
-        reconciliation: z
-          .strictObject({
-            effect: effectRef,
-            result: z.enum([
-              "confirmed_effect",
-              "confirmed_no_effect",
-              "inconclusive",
-            ]),
-            note_id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-          })
-          .optional(),
-      }),
+        "Inspect the durable journal of lb.fetch requests and lb.sh invocations, optionally for one cell. The session defaults to its newest generation; pass generation to inspect an exact one, or use workspace_scope:true without session or generation to discover older generations. Coverage describes the retained scope; raw network and subprocess effects are not tracked. Defaults to unknown or in-flight effects; set all:true for other evidence. Page with next_before as before; cursor_expired includes coverage and restart arguments. An HTTP response or shell exit does not confirm the intended effect. Reconciliation reports use an owned evidence Note ID; inconclusive leaves the effect unresolved. Use dismissed with acknowledge_unknown:true only for an explicit owner decision to dismiss an unknown outcome. A report preserves dispatch evidence and does not retry anything.",
+      inputSchema: z
+        .strictObject({
+          session: sessionRef.optional(),
+          generation: z
+            .string()
+            .regex(/^[a-f0-9]{32}$/)
+            .optional(),
+          workspace_scope: z.literal(true).optional(),
+          id: cellRef.optional(),
+          all: z.boolean().optional(),
+          before: effectCursor.optional(),
+          reconciliation: z
+            .union([
+              z.strictObject({
+                effect: effectRef,
+                result: z.enum([
+                  "confirmed_effect",
+                  "confirmed_no_effect",
+                  "inconclusive",
+                ]),
+                note_id: evidenceNoteId,
+              }),
+              z.strictObject({
+                effect: effectRef,
+                result: z.literal("dismissed"),
+                acknowledge_unknown: z.literal(true),
+              }),
+            ])
+            .optional(),
+        })
+        .refine(
+          ({ workspace_scope, session, generation }) => {
+            return (
+              !workspace_scope ||
+              (session === undefined && generation === undefined)
+            );
+          },
+          {
+            message:
+              "workspace_scope cannot be combined with session or generation",
+          },
+        ),
     },
-    ({ session, id, all, before, reconciliation }) =>
+    ({
+      session,
+      generation,
+      workspace_scope,
+      id,
+      all,
+      before,
+      reconciliation,
+    }) =>
       invoke("effects", session, {
+        generation,
+        workspace_scope,
         id,
         all_effects: all,
         before,

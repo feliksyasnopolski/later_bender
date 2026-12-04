@@ -39,6 +39,14 @@ class Target(BaseHTTPRequestHandler):
             print(json.dumps([route, self.headers.get('Idempotency-Key'), self.headers.get('X-Request-ID')]), file=log)
         if route == 'hold':
             time.sleep(20)
+        if route == 'late':
+            release = Path('/workspace/shared/release-response')
+            deadline = time.monotonic() + 30
+            while not release.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if not release.exists():
+                self.send_error(504)
+                return
         if route == 'reset':
             self.connection.close()
             return
@@ -72,8 +80,10 @@ class CodeModeJournalTest(unittest.TestCase):
             runtime.closed.set()
             workspace, session = "WSR-test", "alpha"
             cell = "CELL-" + "1" * 24
+            generation = "1" * 32
             worker = SimpleNamespace(workspace=workspace, session=session, epoch=1, pid=2, broken=False,
-                                     pending=None, retired=False)
+                                     pending=None, retired=False, generation=generation)
+            runtime.workers[(workspace, session)] = worker
             grants = []
 
             def enqueue(message):
@@ -92,9 +102,11 @@ class CodeModeJournalTest(unittest.TestCase):
 
             worker.enqueue = enqueue
             with closing(connect()) as db, db:
-                db.execute("INSERT INTO code_sessions (workspace,session,epoch) VALUES (?,?,1)", (workspace, session))
-                db.execute("""INSERT INTO code_cells (id,workspace,session,epoch,source,accepted,phase)
-                              VALUES (?,?,?,1,'',0,'started')""", (cell, workspace, session))
+                db.execute("INSERT INTO code_sessions (workspace,session,epoch,generation) VALUES (?,?,1,?)",
+                           (workspace, session, generation))
+                seq = runtime.effects.admit_cell(db, workspace, session, generation, 0)
+                db.execute("""INSERT INTO code_cells (id,workspace,session,epoch,source,accepted,phase,generation,cell_seq)
+                              VALUES (?,?,?,1,'',0,'started',?,?)""", (cell, workspace, session, generation, seq))
             intent = {"type": "effect_intent", "id": cell, "seq": 1, "kind": "sh", "intent": {
                 "command_digest": "a" * 64, "cwd_digest": "b" * 64, "environment_digest": "c" * 64,
                 "cwd": "session", "capture": True,
@@ -112,6 +124,76 @@ class CodeModeJournalTest(unittest.TestCase):
             restored.closed.set()
             unresolved = restored.action(workspace, "effects", {"session": session})["effects"]
             self.assertEqual(grants[:1], [effect["id"] for effect in unresolved])
+
+    def test_lb145_effect_ledger_upgrade_preserves_evidence_and_unknown_prior_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ledger.sqlite3"
+
+            def connect():
+                db = sqlite3.connect(path)
+                db.row_factory = sqlite3.Row
+                return db
+
+            workspace, session = "WSR-legacy", "alpha"
+            cell, effect = "CELL-" + "1" * 24, "EFF-" + "2" * 24
+            # The 63dbabe tables, before effect scope and coverage columns.
+            with closing(connect()) as db, db:
+                db.executescript("""
+                    CREATE TABLE code_sessions (
+                        workspace TEXT NOT NULL, session TEXT NOT NULL, epoch INTEGER NOT NULL,
+                        manifest TEXT NOT NULL DEFAULT '[]', loss TEXT, PRIMARY KEY (workspace, session)
+                    );
+                    CREATE TABLE code_cells (
+                        id TEXT PRIMARY KEY, workspace TEXT NOT NULL, session TEXT NOT NULL, epoch INTEGER NOT NULL,
+                        source TEXT NOT NULL, label TEXT, previous TEXT, accepted REAL NOT NULL, dispatched REAL,
+                        started REAL, finished REAL, cancel_requested REAL, cancel_reason TEXT, deadline REAL, timeout REAL,
+                        phase TEXT NOT NULL, outcome TEXT, log_bytes INTEGER NOT NULL DEFAULT 0,
+                        log_truncated INTEGER NOT NULL DEFAULT 0, recover_bindings INTEGER NOT NULL DEFAULT 0,
+                        render_version INTEGER NOT NULL DEFAULT 1
+                    );
+                    CREATE TABLE code_effects (
+                        ordinal INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                        cell TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, intent TEXT NOT NULL,
+                        intent_at REAL NOT NULL, granted_at REAL, attempted_at REAL,
+                        attempts INTEGER NOT NULL DEFAULT 0, correlated_attempts INTEGER NOT NULL DEFAULT 0,
+                        observed_at REAL, observation TEXT, state TEXT NOT NULL DEFAULT 'not_dispatched', reconciliation TEXT,
+                        UNIQUE(cell, seq)
+                    );
+                """)
+                db.execute("INSERT INTO code_sessions (workspace,session,epoch) VALUES (?,?,8)", (workspace, session))
+                db.execute("""INSERT INTO code_cells (id,workspace,session,epoch,source,accepted,finished,phase)
+                              VALUES (?,?,?,7,'legacy source',1,6,'ok')""", (cell, workspace, session))
+                intent = {"method": "POST", "url": "http:<redacted>",
+                          "correlation": {"kind": "request-id", "header": "x-request-id"}}
+                observation = {"reason": "transport_error"}
+                db.execute("""INSERT INTO code_effects (id,cell,seq,kind,intent,intent_at,granted_at,attempted_at,
+                              attempts,correlated_attempts,observed_at,observation,state)
+                              VALUES (?,?,4,'fetch',?,2,3,4,1,1,5,?,'unknown')""",
+                           (effect, cell, json.dumps(intent), json.dumps(observation)))
+
+            logs = Path(directory) / "logs"
+            runtime = CodeMode(connect, logs, None, None, None)
+            runtime.closed.set()
+            migrated = runtime.action(workspace, "effects", {"session": session})
+            [retained] = migrated["effects"]
+            generation = migrated["scope"]["generation"]
+            self.assertIsNotNone(generation)
+            self.assertEqual(effect, retained["id"])
+            expected_origin = {"session": session, "generation": generation, "cell": cell, "epoch": 7, "epoch_live": False}
+            self.assertEqual(expected_origin, {key: retained["origin"][key] for key in expected_origin})
+            self.assertEqual("unknown", retained["state"])
+            self.assertEqual(intent, retained["intent"])
+            self.assertEqual(observation, retained["observation"])
+            self.assertEqual({"status": "propagated", "strategy": "request-id", "key": effect}, retained["correlation"])
+            self.assertTrue(retained["source_available"])
+            self.assertTrue(migrated["coverage"]["prior_history_unknown"])
+            self.assertIsNone(migrated["coverage"]["pruned_count"])
+            self.assertEqual({"at": None, "cell_seq": None}, migrated["coverage"]["tracked_since"])
+            self.assertEqual(1, migrated["coverage"]["retained_from"]["at"])
+
+            restarted = CodeMode(connect, logs, None, None, None)
+            restarted.closed.set()
+            self.assertEqual(migrated, restarted.action(workspace, "effects", {"session": session, "generation": generation}))
 
     def test_existing_string_cursor_keeps_its_original_rendering_after_ledger_upgrade(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -260,6 +342,38 @@ class CodeModeAcceptance(unittest.TestCase):
     def effects(self, workspace, **options):
         return self.action(workspace, "effects", **options)["effects"]
 
+    def action_error(self, code, workspace, action, **options):
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.action(workspace, action, **options)
+        with error.exception as response:
+            payload = json.load(response)
+        self.assertEqual(code, payload["error"]["code"], payload)
+        return payload
+
+    def assert_effect_coverage(self, page, workspace, session, generation):
+        self.assertEqual({"workspace": workspace, "session": session, "generation": generation}, page["scope"])
+        coverage = page["coverage"]
+        for boundary in ("tracked_since", "retained_from"):
+            self.assertIn("at", coverage[boundary])
+            self.assertIn("cell_seq", coverage[boundary])
+        self.assertIs(type(coverage["pruned_any"]), bool)
+        self.assertTrue(coverage["pruned_count"] is None or coverage["pruned_count"] >= 0)
+        self.assertRegex(coverage["uninstrumented"].lower(), r"raw|unmediated")
+        self.assertRegex(coverage["uninstrumented"].lower(), r"shell|subprocess")
+        return coverage
+
+    def evict_effect_cell(self, workspace, cell):
+        for number in range(1, 18):
+            if number == 17:
+                self.assertEqual("ok", self.observe(workspace, cell)["status"])
+            self.assertEqual(number, self.value(self.submit(workspace, str(number), wait_seconds=3)))
+        for action in ("observe", "log"):
+            self.action_error("cell_not_found", workspace, action, id=cell["id"])
+
+    def make_workspace_removable(self, workspace):
+        subprocess.run(["docker", "exec", workspace, "chown", "-R", f"{os.getuid()}:{os.getgid()}", "/workspace"],
+                       timeout=15, check=True, capture_output=True)
+
     def test_effect_intent_committed_but_grant_fails_closed(self):
         workspace = self.provision()
         self.value(self.submit(workspace, "1", wait_seconds=3))
@@ -320,12 +434,320 @@ class CodeModeAcceptance(unittest.TestCase):
         self.assertEqual(9, self.value(limited))
         page = self.action(workspace, "effects", id=limited["id"], all_effects=True)
         self.assertEqual(6, len(page["effects"]))
-        self.assertLess(len(json.dumps(page)), 4096)
+        self.assertLess(len(json.dumps(page)), 8192)
         rest = self.effects(workspace, id=limited["id"], all_effects=True, before=page["next_before"])
         self.assertEqual(9, len({effect["id"] for effect in page["effects"] + rest}))
-        with self.assertRaises(urllib.error.HTTPError) as error:
-            self.effects(workspace, id=cell["id"], all_effects=True, before=page["next_before"])
-        error.exception.close()
+        self.action_error("effect_not_found", workspace, "effects", id=cell["id"], all_effects=True,
+                          before=page["next_before"])
+
+    def test_detached_unknown_survives_17th_later_cell_and_runner_restart(self):
+        workspace = self.provision()
+        origin, shared = self.effect_target(workspace)
+        cell = self.submit(workspace, f'''
+            console.log('evict this output');
+            try {{
+                await lb.fetch({json.dumps(origin + '/reset/private-source-marker')}, {{
+                    method: 'POST', body: 'private-body-marker', redirect: 'error',
+                    lbEffect: {{correlation: 'idempotency-key'}}
+                }});
+            }} catch {{}}
+            for (let i = 0; i < 7; i++) await lb.fetch('data:text/plain,ok');
+            42
+        ''', wait_seconds=5)
+        self.assertEqual(42, self.value(cell))
+        initial = self.action(workspace, "effects", id=cell["id"])
+        [unknown] = initial["effects"]
+        generation = initial["scope"]["generation"]
+        self.assertIsNotNone(generation)
+        before = self.assert_effect_coverage(initial, workspace, "alpha", generation)
+        expected_origin = {"session": "alpha", "generation": generation, "cell": cell["id"],
+                           "epoch": cell["epoch"], "epoch_live": True}
+        self.assertEqual(expected_origin, {key: unknown["origin"][key] for key in expected_origin})
+        self.assertEqual(1, unknown["origin"]["seq"])
+        self.assertGreater(unknown["origin"]["cell_seq"], before["retained_from"]["cell_seq"])
+        self.assertEqual("unknown", unknown["state"])
+        self.assertTrue(unknown["source_available"])
+        self.assertTrue(unknown["logs_available"])
+        self.assertEqual({"status": "propagated", "strategy": "idempotency-key", "key": unknown["id"]}, unknown["correlation"])
+        arrivals = shared / "requests.jsonl"
+        self.assertEqual([["reset", unknown["id"], None]], list(map(json.loads, arrivals.read_text().splitlines())))
+        log_path = Path(self.storage.name) / "code-mode-logs" / f"{workspace}.{cell['id']}.jsonl"
+        self.assertTrue(log_path.is_file())
+        cursor = self.action(workspace, "effects", id=cell["id"], all_effects=True)["next_before"]
+
+        other_workspace = self.provision(owner=2)
+        uninitialized = self.action(other_workspace, "effects", session=None)
+        self.assertEqual([], uninitialized["effects"])
+        self.assert_effect_coverage(uninitialized, other_workspace, None, None)
+        self.assertEqual(0, self.value(self.submit(other_workspace, "0", wait_seconds=3)))
+        other = self.action(other_workspace, "effects")
+        self.assertEqual([], other["effects"])
+        other_generation = other["scope"]["generation"]
+        self.assertNotEqual(generation, other_generation)
+        self.assert_effect_coverage(other, other_workspace, "alpha", other_generation)
+        self.action_error("session_not_found", other_workspace, "effects", generation=generation)
+        self.action_error("effect_not_found", other_workspace, "effects", all_effects=True, before=cursor)
+        self.action_error("effect_not_found", other_workspace, "effects", reconciliation={
+            "effect": unknown["id"], "result": "confirmed_effect", "note_id": 42, "actor": "user:2",
+        })
+
+        self.evict_effect_cell(workspace, cell)
+        self.assertFalse(log_path.exists())
+        with closing(sqlite3.connect(Path(self.storage.name) / "runner.sqlite3")) as db:
+            self.assertIsNone(db.execute("SELECT source FROM code_cells WHERE id=?", (cell["id"],)).fetchone())
+        current = self.action(workspace, "effects")
+        after = self.assert_effect_coverage(current, workspace, "alpha", generation)
+        self.assertTrue(after["pruned_any"])
+        self.assertEqual(before["tracked_since"], after["tracked_since"])
+        self.assertGreater(after["retained_from"]["cell_seq"], before["retained_from"]["cell_seq"])
+        self.assertNotIn("next_before", current)
+        [detached] = current["effects"]
+        self.assertFalse(detached["source_available"])
+        self.assertFalse(detached["logs_available"])
+        for key in ("id", "origin", "state", "intent", "intent_at", "granted_at", "attempted_at", "observation",
+                    "attempts", "correlation", "last_transition_at"):
+            self.assertEqual(unknown[key], detached[key], key)
+        self.assertNotIn("private-source-marker", json.dumps(current))
+        self.assertNotIn("private-body-marker", json.dumps(current))
+
+        self.make_workspace_removable(workspace)
+        self.stop_runner()
+        self.start_runner()
+        restored = self.action(workspace, "effects", generation=generation)
+        self.assertEqual(after, self.assert_effect_coverage(restored, workspace, "alpha", generation))
+        [rehydrated] = restored["effects"]
+        self.assertEqual({**detached, "origin": {**detached["origin"], "epoch_live": False}}, rehydrated)
+        expiry = self.action(workspace, "effects", id=cell["id"], generation=generation, all_effects=True, before=cursor)
+        self.assertEqual("cursor_expired", expiry["error"]["code"])
+        self.assert_effect_coverage(expiry, workspace, "alpha", generation)
+        restart = expiry["restart"]
+        self.assertEqual({"session": "alpha", "generation": generation, "id": cell["id"], "all": True}, restart)
+        self.assertEqual([rehydrated], self.effects(workspace, session=restart["session"], generation=restart["generation"],
+                                                    id=restart["id"], all_effects=restart["all"]))
+        self.assertEqual([["reset", unknown["id"], None]], list(map(json.loads, arrivals.read_text().splitlines())))
+
+        report = {"effect": unknown["id"], "result": "confirmed_effect", "note_id": 42, "actor": "user:1"}
+        [confirmed] = self.effects(workspace, generation=generation, reconciliation=report)
+        self.assertEqual("unknown", confirmed["state"])
+        self.assertEqual(unknown["observation"], confirmed["observation"])
+        self.assertEqual("confirmed_effect", confirmed["disposition"]["status"])
+        self.assertEqual(42, confirmed["disposition"]["evidence_note_id"])
+        self.assertEqual("user:1", confirmed["disposition"]["actor"])
+        self.assertIsNotNone(confirmed["disposition"]["at"])
+        self.assertEqual([confirmed], self.effects(workspace, generation=generation, reconciliation=report))
+        empty = self.action(workspace, "effects", generation=generation)
+        self.assertEqual([], empty["effects"])
+        self.assertEqual(after, self.assert_effect_coverage(empty, workspace, "alpha", generation))
+        self.assertEqual([["reset", unknown["id"], None]], list(map(json.loads, arrivals.read_text().splitlines())))
+
+    def test_caught_129th_effect_is_a_durable_refusal_and_never_reaches_target(self):
+        workspace = self.provision()
+        origin, shared = self.effect_target(workspace)
+        cell = self.submit(workspace, f'''
+            const post = n => lb.fetch({json.dumps(origin + '/cap-')} + n, {{method:'POST', body:'test'}});
+            for (let i = 1; i <= 128; i++) {{
+                const response = await post(i);
+                if (response.status !== 201) throw new Error(`unexpected response ${{response.status}}`);
+                await response.text();
+            }}
+            let refused;
+            try {{ await post(129); }} catch (error) {{ refused = [error.code, error.scope, error.dispatched]; }}
+            refused
+        ''', wait_seconds=15)
+        self.assertEqual(["effect_capacity_exceeded", "cell", False], self.value(cell))
+        self.assertEqual(1, cell["effects_refused"])
+        self.assertNotIn("effects_dropped", cell)
+        self.assertEqual([[f"cap-{n}", None, None] for n in range(1, 129)],
+                         list(map(json.loads, (shared / "requests.jsonl").read_text().splitlines())))
+
+        self.make_workspace_removable(workspace)
+        self.stop_runner()
+        self.start_runner()
+        observed = self.action(workspace, "observe", projection=True, id=cell["id"])
+        self.assertEqual("ok", observed["status"])
+        self.assertEqual(1, observed["effects_refused"])
+        seen = set()
+        page = self.action(workspace, "effects", id=cell["id"], all_effects=True)
+        while True:
+            self.assertLessEqual(len(page["effects"]), 6)
+            for effect in page["effects"]:
+                self.assertEqual("response_observed", effect["state"])
+                self.assertNotIn(effect["id"], seen)
+                seen.add(effect["id"])
+            if "next_before" not in page:
+                break
+            page = self.action(workspace, "effects", id=cell["id"], all_effects=True, before=page["next_before"])
+        self.assertEqual(128, len(seen))
+
+    def test_protected_generation_quota_keeps_reads_and_disposition_available(self):
+        workspace = self.provision()
+        origin, shared = self.effect_target(workspace)
+        batch = f'''(async () => {{
+            let unknownCount = 0;
+            for (let i = 0; i < 128; i++) {{
+                try {{
+                    await lb.fetch({json.dumps(origin + '/reset')}, {{method:'POST', body:'test', redirect:'error',
+                        lbEffect:{{correlation:'idempotency-key'}}}});
+                }} catch (error) {{
+                    if (error.code) throw error;
+                    unknownCount++;
+                }}
+            }}
+            return unknownCount;
+        }})()'''
+        for _ in range(2):
+            self.assertEqual(128, self.value(self.submit(workspace, batch, wait_seconds=15)))
+        arrivals = shared / "requests.jsonl"
+        sent = list(map(json.loads, arrivals.read_text().splitlines()))
+        self.assertEqual(256, len(sent))
+        self.assertEqual(256, len({request_id for _, request_id, _ in sent}))
+
+        probe = f'''(async () => {{
+            try {{
+                return (await lb.fetch({json.dumps(origin + '/quota-probe')}, {{method:'POST', body:'test'}})).status;
+            }} catch (error) {{ return [error.code, error.scope, error.dispatched]; }}
+        }})()'''
+        denied = self.submit(workspace, probe, wait_seconds=3)
+        self.assertEqual(["effect_quota_exceeded", "generation", False], self.value(denied))
+        self.assertEqual(1, denied["effects_refused"])
+        self.assertEqual(sent, list(map(json.loads, arrivals.read_text().splitlines())))
+        self.assertEqual([], self.effects(workspace, id=denied["id"], all_effects=True))
+
+        page = self.action(workspace, "effects")
+        generation = page["scope"]["generation"]
+        self.assert_effect_coverage(page, workspace, "alpha", generation)
+        self.assertEqual(6, len(page["effects"]))
+        self.assertIn("next_before", page)
+        unknown = page["effects"][0]
+        self.assertEqual("unknown", unknown["state"])
+        [dismissed] = self.effects(workspace, generation=generation, reconciliation={
+            "effect": unknown["id"], "result": "dismissed", "actor": "user:1", "acknowledge_unknown": True,
+        })
+        self.assertEqual("dismissed", dismissed["disposition"]["status"])
+        self.assertNotIn(unknown["id"], [effect["id"] for effect in self.effects(workspace, generation=generation)])
+        self.assertEqual(201, self.value(self.submit(workspace, probe, wait_seconds=3)))
+        self.assertEqual(sent + [["quota-probe", None, None]], list(map(json.loads, arrivals.read_text().splitlines())))
+
+    def test_late_http_observation_updates_only_the_evicted_origin(self):
+        workspace = self.provision()
+        origin, shared = self.effect_target(workspace)
+        cell = self.submit(workspace, f'''
+            void lb.fetch({json.dumps(origin + '/late')}, {{method:'POST', body:'test', redirect:'error',
+                lbEffect:{{correlation:'request-id', responseIdHeader:'x-resource-id'}}}});
+            42
+        ''', wait_seconds=3)
+        self.assertEqual(42, self.value(cell))
+        [inflight] = self.effects(workspace, id=cell["id"])
+        arrivals = shared / "requests.jsonl"
+        self.until(arrivals.exists, bool)
+        self.assertEqual([["late", None, inflight["id"]]], list(map(json.loads, arrivals.read_text().splitlines())))
+        self.evict_effect_cell(workspace, cell)
+        [detached] = self.effects(workspace)
+        self.assertEqual(inflight["id"], detached["id"])
+        self.assertEqual("unknown", detached["state"])
+        self.assertEqual(1, self.value(self.submit(workspace,
+            "require('node:fs').writeFileSync('/workspace/shared/release-response', ''); 1", wait_seconds=3)))
+
+        def all_session_effects():
+            return {effect["id"]: effect for effect in self.effects(workspace, all_effects=True)}
+
+        observed = self.until(all_session_effects,
+                              lambda effects: effects.get(inflight["id"], {}).get("state") == "response_observed")[inflight["id"]]
+        self.assertEqual(detached["origin"], observed["origin"])
+        self.assertEqual(detached["correlation"], observed["correlation"])
+        self.assertTrue(observed["late_after_eviction"])
+        self.assertFalse(observed["source_available"])
+        self.assertFalse(observed["logs_available"])
+        self.assertEqual(201, observed["observation"]["status"])
+        self.assertEqual("12345", observed["observation"]["response_id"])
+        self.assertEqual([], self.effects(workspace))
+
+    def test_reclaimed_name_has_distinct_generation_and_old_unknown_requires_explicit_disposition(self):
+        workspace = self.provision()
+        origin, _ = self.effect_target(workspace)
+        first = self.submit(workspace, f'''
+            try {{
+                await lb.fetch({json.dumps(origin + '/reset')}, {{method:'POST', body:'test', redirect:'error',
+                    lbEffect:{{correlation:'request-id'}}}});
+            }} catch {{}}
+            1
+        ''', wait_seconds=3)
+        self.assertEqual(1, self.value(first))
+        original_page = self.action(workspace, "effects")
+        [original] = original_page["effects"]
+        old_generation = original_page["scope"]["generation"]
+        self.assertEqual(0, self.value(self.submit(workspace, "0", wait_seconds=3)))
+        self.action(workspace, "reset-interpreter")
+        # Creating another retained session at capacity reclaims the oldest
+        # dormant session. Reset each filler so the live worker limit never
+        # supplies a different reason for rejecting it.
+        for count in range(MAX_RETAINED_SESSIONS):
+            session = f"filler-{count}"
+            # First exhaust the Workspace's 64-cell retention without any
+            # individual session hitting its cell cap or being reclaimed.
+            cells = 14 if count < 5 else 1
+            for value in range(cells):
+                source = str(value)
+                if count == value == 0:
+                    source = "for (let i=0; i<7; i++) await lb.fetch('data:text/plain,ok'); 0"
+                self.assertEqual(value, self.value(self.submit(workspace, source, session=session, wait_seconds=3)))
+            if count == 0:
+                filler_page = self.action(workspace, "effects", session=session, all_effects=True)
+                filler_cursor = filler_page["next_before"]
+                filler_generation = filler_page["scope"]["generation"]
+            self.action(workspace, "reset-interpreter", session=session)
+            if count == 4:
+                self.action_error("cell_not_found", workspace, "observe", id=first["id"])
+                [aggregate_detached] = self.effects(workspace)
+                self.assertEqual(original["id"], aggregate_detached["id"])
+                self.assertFalse(aggregate_detached["source_available"])
+        self.assertEqual(2, self.value(self.submit(workspace, "2", wait_seconds=3)))
+
+        current = self.action(workspace, "effects")
+        new_generation = current["scope"]["generation"]
+        self.assertNotEqual(old_generation, new_generation)
+        self.assertEqual([], current["effects"])
+        self.assert_effect_coverage(current, workspace, "alpha", new_generation)
+        old = self.action(workspace, "effects", generation=old_generation)
+        self.assertTrue(self.assert_effect_coverage(old, workspace, "alpha", old_generation)["pruned_any"])
+        [detached] = old["effects"]
+        self.assertEqual(original["id"], detached["id"])
+        self.assertEqual({**original["origin"], "epoch_live": False}, detached["origin"])
+        self.assertFalse(detached["source_available"])
+        self.assertFalse(detached["logs_available"])
+        entire_workspace = self.action(workspace, "effects", session=None)
+        self.assert_effect_coverage(entire_workspace, workspace, None, None)
+        self.assertEqual([detached], entire_workspace["effects"])
+
+        expired = self.action(workspace, "effects", session="filler-0", all_effects=True, before=filler_cursor)
+        self.assertEqual("cursor_expired", expired["error"]["code"])
+        self.assertTrue(self.assert_effect_coverage(expired, workspace, "filler-0", filler_generation)["pruned_any"])
+        self.assertEqual({"all": True, "workspace_scope": True}, expired["restart"])
+        restarted_page = self.action(workspace, "effects", session=None, all_effects=expired["restart"]["all"])
+        self.assertIn(detached, restarted_page["effects"])
+
+        dismissal = {"effect": detached["id"], "result": "dismissed", "actor": "user:1", "acknowledge_unknown": True}
+        self.action_error("effect_not_found", workspace, "effects", generation=new_generation, reconciliation=dismissal)
+        self.action_error("effect_not_found", workspace, "effects", generation=new_generation,
+                          all_effects=True, before=detached["id"])
+        self.action_error("invalid_effect_query", workspace, "effects", generation=old_generation,
+                          reconciliation={key: value for key, value in dismissal.items() if key != "acknowledge_unknown"})
+        self.action_error("invalid_effect_query", workspace, "effects", generation=old_generation, reconciliation={
+            "effect": detached["id"], "result": "confirmed_effect", "actor": "user:1", "reason": "looks fine",
+        })
+        self.assertEqual([detached], self.effects(workspace, generation=old_generation))
+
+        [dismissed] = self.effects(workspace, generation=old_generation, reconciliation=dismissal)
+        self.assertEqual("unknown", dismissed["state"])
+        self.assertEqual(detached["observation"], dismissed["observation"])
+        self.assertEqual("dismissed", dismissed["disposition"]["status"])
+        self.assertIsNone(dismissed["disposition"]["evidence_note_id"])
+        self.assertEqual("user:1", dismissed["disposition"]["actor"])
+        self.assertIsNotNone(dismissed["disposition"]["at"])
+        self.assertEqual([dismissed], self.effects(workspace, generation=old_generation, reconciliation=dismissal))
+        old_empty = self.action(workspace, "effects", generation=old_generation)
+        self.assertEqual([], old_empty["effects"])
+        self.assertTrue(self.assert_effect_coverage(old_empty, workspace, "alpha", old_generation)["pruned_any"])
 
     def test_effects_distinguish_pre_send_failures_timeout_cancel_and_loss(self):
         workspace = self.provision()
@@ -372,7 +794,8 @@ class CodeModeAcceptance(unittest.TestCase):
         self.assertNotIn("observation", pending)
         self.assertEqual("lost", self.observe(workspace, lost)["status"])
         self.assertEqual(at_target, list(map(json.loads, requests.read_text().splitlines())))
-        [report] = self.effects(workspace, reconciliation={"effect": pending["id"], "result": "confirmed_effect", "note_id": 42})
+        [report] = self.effects(workspace, reconciliation={"effect": pending["id"], "result": "confirmed_effect", "note_id": 42,
+                                                           "actor": "user:1"})
         self.assertEqual("confirmed_effect", report["reconciliation"]["reported_result"])
         self.assertEqual("unknown", report["state"])
         self.assertEqual([], self.effects(workspace, id=lost["id"]))

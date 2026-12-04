@@ -15,7 +15,7 @@ from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 
 import code_mode_bridge as bridge
-from code_mode_effects import Effects, EFFECT_ID, matches
+from code_mode_effects import EFFECT_ID, Effects, matches
 
 
 MAX_SESSIONS = 8
@@ -57,11 +57,12 @@ def sync_directory(path):
 
 
 class Worker:
-    def __init__(self, runtime, workspace, session, epoch):
+    def __init__(self, runtime, workspace, session, epoch, generation):
         self.runtime = runtime
         self.workspace = workspace
         self.session = session
         self.epoch = epoch
+        self.generation = generation
         self.token = secrets.token_hex(16)
         self.pid = None
         self.group = None
@@ -230,7 +231,7 @@ class CodeMode:
 
     def message(self, worker, message):
         with self.mutex(worker.workspace), closing(self.connect()) as db:
-            if worker.retired:
+            if worker.retired or self.workers.get((worker.workspace, worker.session)) is not worker:
                 return
             worker.last_message = time.time()
             kind = message["type"]
@@ -239,9 +240,13 @@ class CodeMode:
                 if min(pid, group) < 2:
                     raise ValueError("invalid_worker_pid")
                 worker.pid, worker.group = pid, group
-                if message.get("effect_protocol") != 1:
+                if message.get("effect_protocol") != 2:
                     worker.failure = "interpreter_effect_protocol_mismatch"
                     worker.broken = True
+            elif kind in ("effect_attempt", "effect_observation"):
+                # The registered worker can deliver evidence even after the
+                # ordinary cell has been evicted or while fencing is pending.
+                self.effects.event(db, worker, message)
             elif kind == "start" and message["id"] == worker.pending:
                 id = worker.pending
                 started = time.time()
@@ -254,10 +259,8 @@ class CodeMode:
                 worker.pending = None
             else:
                 cell = db.execute("""
-                    SELECT * FROM code_cells WHERE workspace=? AND session=? AND epoch=? AND id=?
-                    AND (phase='started' OR ?)
-                """, (worker.workspace, worker.session, worker.epoch, message.get("id"),
-                      kind in ("effect_attempt", "effect_observation"))).fetchone()
+                    SELECT * FROM code_cells WHERE workspace=? AND session=? AND generation=? AND epoch=? AND id=? AND phase='started'
+                """, (worker.workspace, worker.session, worker.generation, worker.epoch, message.get("id"))).fetchone()
                 if not cell:
                     return
                 if kind == "result":
@@ -281,9 +284,12 @@ class CodeMode:
                     self.sdk(db, worker, cell, message)
                 elif kind == "effect_intent":
                     self.effects.intent(db, worker, cell, message)
-                elif kind in ("effect_attempt", "effect_observation"):
-                    self.effects.event(db, worker, cell, message)
             self.dispatch(db, worker)
+
+    def effect_epoch_live(self, effect):
+        worker = self.workers.get((effect["workspace"], effect["session"]))
+        return bool(worker and not worker.retired and not worker.broken and worker.generation == effect["generation"]
+                    and worker.epoch == effect["epoch"])
 
     def dispatch(self, db, worker):
         if worker.pid is None or worker.pending or worker.broken:
@@ -495,6 +501,7 @@ class CodeMode:
         # A reclaimed implicit session may later be recreated. A fresh epoch
         # seed prevents that from looking like the old interpreter survived.
         epoch = row["epoch"] if row else 1 + (secrets.randbits(48) if payload.get("projection") else 0)
+        generation = row["generation"] if row else secrets.token_hex(16)
         previous = db.execute("""
             SELECT id FROM code_cells WHERE workspace=? AND session=? ORDER BY rowid DESC LIMIT 1
         """, (workspace, session)).fetchone()
@@ -505,19 +512,24 @@ class CodeMode:
             raise ValueError("cell_limit")
         id = "CELL-" + secrets.token_hex(12)
         with db:
+            now = time.time()
+            cell_seq = self.effects.admit_cell(db, workspace, session, generation, now)
             if not row:
-                db.execute("INSERT INTO code_sessions (workspace,session,epoch) VALUES (?,?,?)", (workspace, session, epoch))
+                db.execute("INSERT INTO code_sessions (workspace,session,epoch,generation) VALUES (?,?,?,?)",
+                           (workspace, session, epoch, generation))
             db.execute("""
-                INSERT INTO code_cells (id,workspace,session,epoch,source,label,previous,accepted,timeout,recover_bindings,render_version,phase)
-                VALUES (?,?,?,?,?,?,?,?,?,?,2,'accepted')
-            """, (id, workspace, session, epoch, source, label, previous["id"] if previous else None, time.time(), timeout, recover_bindings))
+                INSERT INTO code_cells (id,workspace,session,epoch,generation,cell_seq,source,label,previous,accepted,
+                                        timeout,recover_bindings,render_version,phase)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,2,'accepted')
+            """, (id, workspace, session, epoch, generation, cell_seq, source, label, previous["id"] if previous else None,
+                  now, timeout, recover_bindings))
         if payload.get("sdk_token"):
             self.sdk_contexts[id] = {"token": payload["sdk_token"], "conversation": payload.get("conversation"), "names": payload["sdk_names"],
                                      "count": 0, "last_seq": 0}
         key = (workspace, session)
         if not worker:
             try:
-                worker = Worker(self, workspace, session, epoch)
+                worker = Worker(self, workspace, session, epoch, generation)
             except OSError:
                 self.lose(workspace, "interpreter_failed_to_start", session)
                 return id
@@ -555,10 +567,11 @@ class CodeMode:
                 per_session += int(same)
         with db:
             db.executemany("DELETE FROM code_sdk_calls WHERE cell=?", [(id,) for id in victims])
-            db.executemany("DELETE FROM code_effects WHERE cell=?", [(id,) for id in victims])
+            self.effects.prune(db, workspace, victims)
             db.executemany("DELETE FROM code_cells WHERE id=?", [(id,) for id in victims])
             if reclaimed:
                 db.execute("DELETE FROM code_sessions WHERE workspace=? AND session=?", (workspace, reclaimed))
+            self.effects.prune_generations(db, workspace)
         for id in victims:
             self.log_path(workspace, id).unlink(missing_ok=True)
 
@@ -592,7 +605,8 @@ class CodeMode:
                 status != "lost" and (cell["finished"] or current) >= cell["deadline"]
             )
         )
-        return {"id": cell["id"], "session": session, "epoch": cell["epoch"], "current_epoch": state["epoch"],
+        return {"id": cell["id"], "session": session, "generation": cell["generation"],
+                "effects_refused": cell["effects_refused"], "epoch": cell["epoch"], "current_epoch": state["epoch"],
                 "loss": json.loads(state["loss"]) if state["loss"] else None,
                 "previous": cell["previous"], "label": cell["label"], "source_head": cell["source"][:160],
                 "status": status, "phase": cell["phase"], "behind": behind,
@@ -690,7 +704,7 @@ class CodeMode:
         if not diagnostics and outcome.get("status") == cell["status"]:
             outcome.pop("status")
         pending = db.execute("SELECT COUNT(*) FROM code_sdk_calls WHERE cell=? AND state IN ('intent','unresolved')", (cell["id"],)).fetchone()[0]
-        header = {"id": cell["id"], "session": cell["session"], "epoch": cell["epoch"], "status": cell["status"],
+        header = {"id": cell["id"], "session": cell["session"], "generation": cell["generation"], "epoch": cell["epoch"], "status": cell["status"],
                   "next_since": next_since, "more": next_since < offset, "sections": sections}
         optional = {"current_epoch": cell["current_epoch"] if cell["current_epoch"] != cell["epoch"] else None,
                     "loss": self.loss_notice(workspace, cell["session"], cell["loss"], diagnostics=diagnostics, seen_loss=seen_loss),
@@ -699,7 +713,8 @@ class CodeMode:
                     "start_ack_overdue": cell["start_ack_overdue"] or None, "progress": progress,
                     "cancel_reason": cell["cancel_reason"], "deadline_exceeded": cell["deadline_exceeded"] or None,
                     "runtime_unverified": cell.get("runtime_unverified"), "outcome": outcome or None,
-                    "log_truncated": cell["log_truncated"] or None, "sdk_unresolved": pending or None}
+                     "log_truncated": cell["log_truncated"] or None, "sdk_unresolved": pending or None,
+                     "effects_refused": cell["effects_refused"] or None}
         header.update({key: value for key, value in optional.items() if value is not None})
         if diagnostics:
             header.update({key: cell[key] for key in ("current_epoch", "phase", "accepted_at", "dispatched_at", "started_at",
@@ -714,7 +729,8 @@ class CodeMode:
     def action(self, workspace, action, payload):
         session, id = payload.get("session"), payload.get("id")
         projection = payload.get("projection", False)
-        if (projection or action != "reset-container") and (not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", session)):
+        session_optional = action == "effects" or action == "reset-container" and not projection
+        if not (session_optional and session is None) and (not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", session)):
             raise ValueError("invalid_session")
         if id is not None and (not isinstance(id, str) or not re.fullmatch(r"CELL-[0-9a-f]{24}", id)):
             raise ValueError("invalid_cell_id")
@@ -730,13 +746,11 @@ class CodeMode:
         mutex = self.mutex(workspace)
         runtime_unverified = False
         with mutex, closing(self.connect()) as db:
-            if action == "effects" or projection and (action != "submit" or not payload.get("allow_create")):
+            if action == "effects":
+                return self.effects.inspect(db, workspace, session, id, payload, self.effect_epoch_live)
+            if projection and (action != "submit" or not payload.get("allow_create")):
                 if not db.execute("SELECT 1 FROM code_sessions WHERE workspace=? AND session=?", (workspace, session)).fetchone():
                     raise ValueError("session_not_found")
-            if action == "effects":
-                if id and not db.execute("SELECT 1 FROM code_cells WHERE workspace=? AND session=? AND id=?", (workspace, session, id)).fetchone():
-                    raise ValueError("cell_not_found")
-                return self.effects.inspect(db, workspace, session, id, payload)
             if projection and action == "submit":
                 names = payload.get("sdk_names")
                 if (not bridge.configured() or not payload.get("sdk_token") or not isinstance(names, list) or not 1 <= len(names) <= 128
@@ -831,7 +845,9 @@ class CodeMode:
             for row in db.execute("SELECT id FROM code_cells WHERE workspace=? AND finished IS NULL", (workspace,)):
                 self.sdk_contexts.pop(row["id"], None)
             db.execute("DELETE FROM code_sdk_calls WHERE cell IN (SELECT id FROM code_cells WHERE workspace=?)", (workspace,))
-            db.execute("DELETE FROM code_effects WHERE cell IN (SELECT id FROM code_cells WHERE workspace=?)", (workspace,))
+            db.execute("DELETE FROM code_effects WHERE workspace=?", (workspace,))
+            db.execute("DELETE FROM code_effect_generations WHERE workspace=?", (workspace,))
+            db.execute("DELETE FROM code_effect_workspaces WHERE workspace=?", (workspace,))
             db.execute("DELETE FROM code_cells WHERE workspace=?", (workspace,))
             db.execute("DELETE FROM code_sessions WHERE workspace=?", (workspace,))
         self.generations.pop(workspace, None)

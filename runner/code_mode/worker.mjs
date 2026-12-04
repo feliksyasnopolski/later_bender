@@ -85,6 +85,16 @@ function digest(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
+class EffectCapacityError extends Error {
+  constructor({ error, code, scope, dispatched }) {
+    super(error);
+    this.name = 'EffectCapacityError';
+    this.code = code;
+    this.scope = scope;
+    this.dispatched = dispatched;
+  }
+}
+
 function runEffect(kind, intent, current, dispatch) {
   const cell = cells.getStore();
   const seq = ++cell.effectSeq;
@@ -104,7 +114,7 @@ function runEffect(kind, intent, current, dispatch) {
         grants.set(key, resolve);
         send({ type: 'effect_intent', id: cell.id, seq, kind, intent });
       });
-      if (grant.error) throw new Error(grant.error);
+      if (grant.error) throw grant.code ? new EffectCapacityError(grant) : new Error(grant.error);
       effect = grant.effect;
       if (current.aborted || !active.has(cell.id)) {
         operation = { evidence: { state: 'not_dispatched', reason: 'cancelled_before_call' },
@@ -408,7 +418,11 @@ async function evaluate({ id, source, sdk_names: names, recover_bindings: recove
       result = { status: 'ok', value: encoded };
     } catch (error) {
       const location = describeError(error, id, compiled?.shifted);
-      const failure = error instanceof LbError ? { phase: 'lb_tool', code: error.code, retryable: error.retryable } : { phase: compiled ? 'runtime' : 'compile' };
+      let failure = { phase: compiled ? 'runtime' : 'compile' };
+      if (error instanceof LbError) failure = { phase: 'lb_tool', code: error.code, retryable: error.retryable };
+      if (error instanceof EffectCapacityError) {
+        failure = { ...failure, code: error.code, scope: error.scope, dispatched: error.dispatched };
+      }
       result = { status: 'error', error: { ...failure, ...location } };
       const recoverable = compiled?.recoverableNames() ?? [];
       if (recoverable.length) {
@@ -471,5 +485,5 @@ input.on('line', line => {
   }
 });
 input.on('close', () => process.exit());
-send({ type: 'ready', pid: process.pid, group: Number(process.env.LB_CODE_MODE_GROUP), effect_protocol: 1 });
+send({ type: 'ready', pid: process.pid, group: Number(process.env.LB_CODE_MODE_GROUP), effect_protocol: 2 });
 setInterval(() => send({ type: 'heartbeat' }), 1000).unref();

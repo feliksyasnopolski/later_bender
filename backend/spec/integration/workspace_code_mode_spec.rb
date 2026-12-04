@@ -89,14 +89,81 @@ RSpec.describe "Managed Code Mode Workspace", type: :request do
     post "/internal/code-mode", params: { code_mode_payload: { action: "effects", session: session, all_effects: true, before: effect } }.to_json, headers: headers
     expect(response).to have_http_status(:ok)
 
-    report = { "effect" => effect, "result" => "inconclusive", "note_id" => note.id }
+    report = { "effect" => effect, "result" => "confirmed_effect", "note_id" => note.id }
     expect(runner).to receive(:request).with(:post, "/workspaces/WSR-managed/code-mode/effects", {
-      "session" => session, "projection" => true, "reconciliation" => report
+      "session" => session, "projection" => true, "reconciliation" => report.merge("actor" => owner.id.to_s)
     }).and_return("effects" => [ { "id" => effect } ])
     [ other_note.id, note.id ].each do |note_id|
-      payload = { action: "effects", session: session, reconciliation: report.merge("note_id" => note_id, "ignored" => "secret") }
+      payload = { action: "effects", session: session, reconciliation: report.merge("note_id" => note_id, "actor" => "spoofed", "reason" => "ignored") }
       post "/internal/code-mode", params: { code_mode_payload: payload }.to_json, headers: headers
       expect(response).to have_http_status(note_id == note.id ? :ok : :not_found)
     end
+
+    report = { "effect" => effect, "result" => "dismissed" }
+    [
+      report.merge("reason" => "model guessed"),
+      report.merge("acknowledge_unknown" => "true"),
+      report.merge("result" => "confirmed_no_effect")
+    ].each do |invalid_report|
+      payload = { action: "effects", session: session, reconciliation: invalid_report }
+      post "/internal/code-mode", params: { code_mode_payload: payload }.to_json, headers: headers
+      expect(response).to have_http_status(:unprocessable_content)
+      expect(json_body.dig("error", "code")).to eq("invalid_effect_query")
+    end
+
+    [ report.merge("acknowledge_unknown" => true), report.merge("result" => "inconclusive", "note_id" => note.id) ].each do |valid_report|
+      expect(runner).to receive(:request).with(:post, "/workspaces/WSR-managed/code-mode/effects", {
+        "session" => session, "projection" => true, "reconciliation" => valid_report.merge("actor" => owner.id.to_s)
+      }).and_return("effects" => [])
+      payload = { action: "effects", session: session, reconciliation: valid_report }
+      post "/internal/code-mode", params: { code_mode_payload: payload }.to_json, headers: headers
+      expect(response).to have_http_status(:ok)
+    end
+  end
+
+  it "routes generation and Workspace-wide effect queries and preserves qualified cursor expiry" do
+    key = "local-bridge-key"
+    allow(ENV).to receive(:[]).and_call_original
+    allow(ENV).to receive(:[]).with("LB_CODE_MODE_BRIDGE_KEY").and_return(key)
+    owner = create(:user)
+    _, token = ApiToken.issue!(user: owner, name: "owner")
+    _, other_token = ApiToken.issue!(user: create(:user), name: "other")
+    workspace = owner.workspaces.create!(Workspace.hosted_attributes({ "ref" => "WSR-managed" }, {}).merge(managed_code_mode: true))
+    runner = instance_double(WorkspaceRunnerClient)
+    allow(WorkspaceRunnerClient).to receive(:new).and_return(runner)
+    headers = json_headers(token).merge("X-Code-Mode-Key" => key)
+    session = "JS-#{'a' * 48}"
+    generation = "b" * 32
+    cursor = "EFC-#{'c' * 24}-#{generation}-#{'d' * 32}"
+    coverage = { "pruned_any" => true, "pruned_count" => nil }
+    restart = { "session" => session, "generation" => generation, "all" => true }
+
+    expect(runner).to receive(:request).with(:post, "/workspaces/WSR-managed/code-mode/effects", {
+      "session" => session, "generation" => generation, "before" => cursor, "all_effects" => true, "projection" => true
+    }).and_return({
+      "scope" => { "workspace" => "WSR-managed", "session" => session, "generation" => generation }, "coverage" => coverage,
+      "effects" => [], "error" => { "code" => "cursor_expired" }, "restart" => restart
+    })
+    payload = { action: "effects", session: session, generation: generation, before: cursor, all_effects: true }
+    post "/internal/code-mode", params: { code_mode_payload: payload }.to_json, headers: headers
+    expect(response).to have_http_status(:ok)
+    expect(json_body).to include("coverage" => coverage, "restart" => restart, "error" => { "code" => "cursor_expired" })
+    expect(json_body["scope"]).to eq("workspace" => workspace.ref, "session" => session, "generation" => generation)
+
+    payload = { action: "effects", workspace_scope: true }
+    post "/internal/code-mode", params: { code_mode_payload: payload }.to_json, headers: json_headers(other_token).merge("X-Code-Mode-Key" => key)
+    expect(response).to have_http_status(:not_found)
+
+    [ { session: session }, { generation: generation }, { action: "observe" } ].each do |conflict|
+      post "/internal/code-mode", params: { code_mode_payload: payload.merge(conflict) }.to_json, headers: headers
+      expect(response).to have_http_status(:unprocessable_content)
+    end
+
+    expect(runner).to receive(:request).with(:post, "/workspaces/WSR-managed/code-mode/effects", { "projection" => true }).and_return({
+      "scope" => { "workspace" => "WSR-managed", "session" => nil, "generation" => nil }, "coverage" => coverage, "effects" => []
+    })
+    post "/internal/code-mode", params: { code_mode_payload: payload }.to_json, headers: headers
+    expect(response).to have_http_status(:ok)
+    expect(json_body).to include("coverage" => coverage, "effects" => [], "scope" => { "workspace" => workspace.ref, "session" => nil, "generation" => nil })
   end
 end

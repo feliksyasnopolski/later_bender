@@ -12,7 +12,7 @@ module Api
       return error_response("validation_failed", "Invalid Code Mode request", 422) if request.content_length.to_i > 512.kilobytes
 
       input = request_payload["code_mode_payload"]
-      return error_response("validation_failed", "Invalid Code Mode session", 422) unless input.is_a?(Hash) && input["session"].to_s.match?(/\AJS-[a-f0-9]{48}\z/)
+      return error_response("validation_failed", "Invalid Code Mode session", 422) unless input.is_a?(Hash) && valid_scope?(input)
 
       action = input["action"]
       return error_response("validation_failed", "Invalid Code Mode action", 422) unless (WorkspaceCodeMode::ACTIONS - [ "log" ]).include?(action)
@@ -24,20 +24,25 @@ module Api
         payload["conversation"] = input["conversation"]
         payload["sdk_names"] = input["sdk_names"]
       elsif action == "effects"
-        payload.merge!(input.slice("before", "all_effects"))
+        if input.key?("generation") && !(input["generation"].is_a?(String) && input["generation"].match?(/\A[a-f0-9]{32}\z/))
+          return error_response("invalid_effect_query", "Invalid Code Mode session generation", 422)
+        end
+        payload.merge!(input.slice("before", "all_effects", "generation"))
         if input.key?("reconciliation")
           report = input["reconciliation"]
-          unless report.is_a?(Hash) && report["note_id"].is_a?(Integer) && report["note_id"].between?(1, 2**53 - 1)
-            return error_response("invalid_effect_query", "Pass an owned Note ID with the reconciliation report", 422)
+          unless valid_report?(report)
+            return error_response("invalid_effect_query", "Reports require an owned Note ID or dismissal with acknowledge_unknown:true", 422)
           end
-          current_user.notes.find(report["note_id"])
-          payload["reconciliation"] = report.slice("effect", "result", "note_id")
+          current_user.notes.find(report["note_id"]) if report.key?("note_id")
+          payload["reconciliation"] = report.slice("effect", "result", "note_id", "acknowledge_unknown").merge("actor" => current_user.id.to_s)
         end
       end
       render json: WorkspaceCodeMode.new(user: current_user).call(action, payload)
     rescue WorkspaceRunnerClient::Unavailable => error
       if RUNNER_NOT_FOUND.include?(error.code)
         error_response("not_found", "Code Mode session or cell not found", 404)
+      elsif error.code == "effect_disposition_conflict"
+        error_response(error.code, "Only an unresolved unknown effect can receive a new disposition", 422)
       elsif RUNNER_VALIDATION.include?(error.code)
         error_response(error.code, "Invalid Code Mode request (#{error.code})", 422)
       elsif RUNNER_CAPACITY.include?(error.code)
@@ -48,6 +53,32 @@ module Api
     end
 
     private
+
+    def valid_scope?(input)
+      if input.key?("workspace_scope")
+        return input["workspace_scope"] == true && input["action"] == "effects" && !input.key?("session") && !input.key?("generation")
+      end
+
+      input["session"].is_a?(String) && input["session"].match?(/\AJS-[a-f0-9]{48}\z/)
+    end
+
+    def valid_report?(report)
+      return false unless report.is_a?(Hash)
+
+      if report.key?("note_id")
+        note_id = report["note_id"]
+        return false unless note_id.is_a?(Integer) && note_id.between?(1, 2**53 - 1)
+      end
+
+      case report["result"]
+      when "confirmed_effect", "confirmed_no_effect", "inconclusive"
+        report.key?("note_id") && !report.key?("acknowledge_unknown")
+      when "dismissed"
+        report["acknowledge_unknown"] == true && !report.key?("note_id")
+      else
+        false
+      end
+    end
 
     def authenticate_bridge!
       key = ENV["LB_CODE_MODE_BRIDGE_KEY"]

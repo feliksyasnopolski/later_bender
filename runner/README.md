@@ -191,14 +191,33 @@ without changing the host CLI environment.
   automatically retried; with a lost `session:"new"` response, even its generated
   session ref may be unknown to a client without authenticated host identity.
 - Use `js_effects({session, id?})` to recover unknown or in-flight `lb.sh` and
-  `lb.fetch` effects anywhere in the retained session, including earlier
-  interpreter epochs. Pass `all:true` for pre-dispatch failures and observed
-  responses/exits, or `before:next_before` for the next page (six entries per
-  page). If you verified the outcome externally, record it with
-  `reconciliation:{effect, result, note_id}` using an owned evidence Note.
-  The latest reported finding is separate from the runner's evidence. A
-  conclusive report removes the entry from the default unknown view; use
-  `all:true` to see both. This tool neither starts a container nor retries work.
+  `lb.fetch` effects in the current session generation, including earlier
+  interpreter epochs. Use `workspace_scope:true` to find evidence from
+  reclaimed generations, or `session` and `generation` for an exact origin.
+  Pass `all:true` for other evidence and reuse the query with
+  `before:next_before` for the next page (six entries per page). An expired
+  cursor returns `cursor_expired`, coverage and restart arguments. Retained
+  legacy effect-ID anchors are accepted; a missing legacy ID cannot be
+  authenticated as an expired cursor.
+- Even an empty effects response includes scope and coverage. `tracked_since`
+  is the first cell admitted under this retention protocol. Older retained
+  journal records can still appear. `retained_from` is the earliest remaining
+  ordinary cell in scope; it does not rule out holes or older detached effects.
+  The pruning count measures ordinary cells, not effects. Upgraded scopes
+  conservatively report possible pruning and an unknown count for earlier
+  history. Each effect reports origin and source/log availability;
+  `epoch_live` describes the worker currently known to the supervisor, not
+  whether child or external activity stopped. Correlation is marked propagated
+  only for a matching outgoing transport header.
+- If you verified an unknown outcome externally, submit
+  `reconciliation:{effect, result, note_id}` with an owned evidence Note.
+  `inconclusive` keeps the effect unresolved. Use
+  `reconciliation:{effect, result:"dismissed", acknowledge_unknown:true}`
+  only for an explicit owner decision to dismiss an unknown. The attributed
+  disposition is separate from the runner's transport evidence and dismissal
+  makes no claim about the outcome. A final disposition is idempotent and
+  removes the effect from the default view; use `all:true` to see the retained
+  evidence. This tool neither starts a container nor retries work.
 - For an instrumented call, the runner commits intent and then commits
   dispatch authorization before releasing the worker to call Bash or native
   fetch. No committed authorization means the call could not dispatch.
@@ -242,9 +261,25 @@ without changing the host CLI environment.
   These fingerprints help compare intent; they cannot prove identical payloads
   or reconstruct a command or URL. Raw headers, bodies, arbitrary shell text,
   URL hosts/paths and exception text are excluded from the effect ledger. The
-  existing cell source, result and logs retain their usual behavior. Effects
-  share the existing cell retention window, with a limit of 128 per cell;
-  keep evidence you need beyond that window in canonical state.
+  existing cell source, result and logs retain their usual behavior. Compact
+  unresolved evidence survives cell, log and session reclamation. Legitimate
+  observations received after cell eviction are marked `late_after_eviction`.
+  Detached evidence that settles can be pruned on the next cell admission.
+  Keep evidence you need long term in canonical state. Workspace destruction
+  removes the journal; an intact runner disk is required for rehydration.
+- The 129th admitted effect request in a cell receives
+  `effect_capacity_exceeded` (`scope:"cell"`, `dispatched:false`). New effects
+  are also refused with `effect_quota_exceeded` at 256 protected records per
+  generation or 1,024 per Workspace. The runner persists `effects_refused`
+  in the retained cell header even if JavaScript catches the error. Refusals
+  occur before dispatch and create no effect row. Reads and dispositions do
+  not require new slots. Existing evidence is migrated in place and may exceed
+  the logical quota; no such evidence is evicted to admit new work. The quotas
+  are logical record counts, not host-wide disk reservations. A failed ledger
+  write fences the worker; a failure after grant leaves the outcome unknown.
+  Upgrade the runner and Code Mode image together for effect protocol 2. Allow
+  disk space for SQLite's migration transaction and keep the migrated ledger
+  on a runner that understands detached evidence; older runners prune it.
 - Completed values and the last-known binding manifest commit in the same
   SQLite transaction. Plain JSON data and an explicit `undefined` marker are
   supported. Cycles, BigInt, Map/Set, Buffer, class instances, accessors and

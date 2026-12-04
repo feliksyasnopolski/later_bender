@@ -26,6 +26,10 @@ class WorkspaceCodeMode
     raise ArgumentError, "Unknown Code Mode action" unless ACTIONS.include?(action)
 
     workspace = action == "submit" && payload.fetch("allow_create", true) ? workspace! : @user.workspaces.find_by!(managed_code_mode: true)
-    @runner.request(:post, "/workspaces/#{workspace.runner_handle}/code-mode/#{action}", payload)
+    result = @runner.request(:post, "/workspaces/#{workspace.runner_handle}/code-mode/#{action}", payload)
+    if action == "effects" && result["scope"].is_a?(Hash)
+      result["scope"]["workspace"] = workspace.ref
+    end
+    result
   end
 end

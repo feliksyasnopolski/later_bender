@@ -6,6 +6,10 @@ import { createApp } from "../src/server.js";
 
 const bridgeKey = "test-internal-key";
 const lossMarker = "a".repeat(64);
+const generation = "b".repeat(32);
+const signedCursor = `EFC-${"9".repeat(24)}-${generation}-${"a".repeat(32)}`;
+const workspaceCursor = `EFC-${"9".repeat(24)}-${"0".repeat(32)}-${"a".repeat(32)}`;
+const coverage = { pruned_any: true, pruned_count: null };
 
 test("Code Mode resolves only approved host metadata and keeps the granular MCP and SDK on the authenticated API", async () => {
   const config = {
@@ -22,10 +26,24 @@ test("Code Mode resolves only approved host metadata and keeps the granular MCP 
       assert.equal(key, bridgeKey);
       observed.push(payload);
       if (payload.action === "cancel") throw new ApiError("code_mode_unavailable", 503, "Runner unavailable");
+      if (payload.action === "effects") {
+        return {
+          scope: { workspace: "WS-managed", session: payload.session ?? null, generation: payload.generation ?? null },
+          coverage,
+          effects: [],
+          ...(payload.before === signedCursor || payload.before === workspaceCursor ? {
+            error: { code: "cursor_expired", message: "Cursor is no longer retained" },
+            restart: {
+              all: payload.all_effects ?? false,
+              ...(payload.workspace_scope === true ? { workspace_scope: true } : { session: payload.session, generation }),
+            },
+          } : {}),
+        };
+      }
       return {
         session: payload.session,
         status: "ok",
-        ...(observed.length === 1 ? { first_cell: true } : {}),
+        ...(observed.length === 1 ? { first_cell: true, effects_refused: 1 } : {}),
         ...(payload.diagnostics ? { loss: { reason: "supervisor_restarted", epoch: 1, marker: lossMarker } } : {}),
         sections: [{ kind: "value (text)", text: "🍊\n42" }],
       };
@@ -72,7 +90,9 @@ test("Code Mode resolves only approved host metadata and keeps the granular MCP 
     const implicit = header(first).session;
     assert.equal(first.structuredContent, undefined);
     assert.equal(header(first).first_cell, undefined);
+    assert.equal(header(first).effects_refused, 1);
     assert.match(first.content[1].text, /Use the lb prefix/);
+    assert.match(first.content[1].text, /js_effects.*128 effects per cell.*refused before dispatch/);
     assert.equal(first.content[2].text, "value (text)\n🍊\n42");
     assert.equal(observed[0].conversation, "same");
     assert.equal(observed[0].wait_seconds, 0);
@@ -101,13 +121,55 @@ test("Code Mode resolves only approved host metadata and keeps the granular MCP 
     const effect = `EFF-${"7".repeat(24)}`;
     const cell = `CELL-${"8".repeat(24)}`;
     const report = { effect, result: "inconclusive", note_id: 411 };
-    assert.equal(header(await call("owner", "js_effects", { id: cell, all: true, before: effect }, anthropic)).session, implicit);
+    const empty = header(await call("owner", "js_effects", { id: cell, all: true, before: effect }, anthropic));
+    assert.deepEqual(empty, {
+      scope: { workspace: "WS-managed", session: implicit, generation: null }, coverage, effects: [],
+    });
     assert.deepEqual(JSON.parse(JSON.stringify(observed.at(-1))), {
       session: implicit, action: "effects", allow_create: false, id: cell, all_effects: true, before: effect,
     });
     await call("custom", "js_effects", { session: explicit, reconciliation: report });
     assert.deepEqual(observed.at(-1)?.reconciliation, report);
-    assert.equal((await call("owner", "js_effects", { before: 12 }, anthropic)).isError, true);
+    const dismissal = { effect, result: "dismissed", acknowledge_unknown: true };
+    await call("custom", "js_effects", { session: explicit, generation, reconciliation: dismissal });
+    assert.deepEqual(observed.at(-1)?.reconciliation, dismissal);
+    assert.equal(observed.at(-1)?.generation, generation);
+
+    const expired = await call("owner", "js_effects", { generation, all: true, before: signedCursor }, anthropic);
+    assert.equal(expired.isError, true);
+    assert.deepEqual(header(expired), {
+      scope: { workspace: "WS-managed", session: implicit, generation }, coverage, effects: [],
+      error: { code: "cursor_expired", message: "Cursor is no longer retained" },
+      restart: { session: implicit, generation, all: true },
+    });
+    assert.equal(observed.at(-1)?.before, signedCursor);
+    assert.equal((await call("owner", "js_effects", header(expired).restart, anthropic)).isError, undefined);
+
+    for (const token of ["owner", "custom"]) {
+      const workspace = await call(token, "js_effects", { workspace_scope: true }, anthropic);
+      assert.equal(workspace.isError, undefined);
+      assert.deepEqual(header(workspace).scope, { workspace: "WS-managed", session: null, generation: null });
+      assert.equal(observed.at(-1)?.workspace_scope, true);
+      assert.equal(observed.at(-1)?.session, undefined);
+    }
+    const workspaceExpired = await call("custom", "js_effects", { workspace_scope: true, before: workspaceCursor });
+    assert.equal(workspaceExpired.isError, true);
+    assert.deepEqual(header(workspaceExpired).restart, { workspace_scope: true, all: false });
+    assert.equal((await call("custom", "js_effects", header(workspaceExpired).restart)).isError, undefined);
+    const effectCalls = observed.length;
+    for (const args of [
+      { before: 12 },
+      { generation: "bad" },
+      { workspace_scope: true, session: explicit },
+      { workspace_scope: true, generation },
+      { reconciliation: { effect, result: "confirmed_no_effect" } },
+      { reconciliation: { effect, result: "dismissed", reason: "model guessed" } },
+      { reconciliation: { ...dismissal, acknowledge_unknown: false } },
+      { reconciliation: { ...dismissal, actor: "spoofed" } },
+    ]) {
+      assert.equal((await call("owner", "js_effects", args, anthropic)).isError, true);
+    }
+    assert.equal(observed.length, effectCalls);
 
     async function sdk(token: string, name: string, args: object, key = bridgeKey) {
       const response = await fetch(`${base}/internal/code-mode/sdk`, {
