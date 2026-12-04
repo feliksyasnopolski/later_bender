@@ -148,7 +148,8 @@ class CodeMode:
                 source TEXT NOT NULL, label TEXT, previous TEXT, accepted REAL NOT NULL, dispatched REAL,
                 started REAL, finished REAL, cancel_requested REAL, cancel_reason TEXT, deadline REAL, timeout REAL,
                 phase TEXT NOT NULL, outcome TEXT, log_bytes INTEGER NOT NULL DEFAULT 0,
-                log_truncated INTEGER NOT NULL DEFAULT 0
+                log_truncated INTEGER NOT NULL DEFAULT 0, recover_bindings INTEGER NOT NULL DEFAULT 0,
+                render_version INTEGER NOT NULL DEFAULT 1
               );
               CREATE INDEX IF NOT EXISTS code_cell_sessions ON code_cells (workspace, session);
               CREATE TABLE IF NOT EXISTS code_sdk_calls (
@@ -156,6 +157,11 @@ class CodeMode:
                 state TEXT NOT NULL, result TEXT, PRIMARY KEY (cell, seq)
               );
             """)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(code_cells)")}
+            if "recover_bindings" not in columns:
+                db.execute("ALTER TABLE code_cells ADD COLUMN recover_bindings INTEGER NOT NULL DEFAULT 0")
+            if "render_version" not in columns:
+                db.execute("ALTER TABLE code_cells ADD COLUMN render_version INTEGER NOT NULL DEFAULT 1")
             retained = {f"{row['workspace']}.{row['id']}.jsonl" for row in db.execute(
                 "SELECT workspace, id FROM code_cells WHERE log_bytes > 0")}
             for path in self.storage.glob("WSR-*.CELL-*.jsonl"):
@@ -277,14 +283,14 @@ class CodeMode:
         if active >= MAX_ACTIVE:
             return
         job = db.execute("""
-            SELECT id, source FROM code_cells WHERE workspace=? AND session=? AND epoch=? AND phase='accepted'
+            SELECT id, source, recover_bindings FROM code_cells WHERE workspace=? AND session=? AND epoch=? AND phase='accepted'
             ORDER BY rowid LIMIT 1
         """, args).fetchone()
         if job:
             with db:
                 db.execute("UPDATE code_cells SET phase='dispatched', dispatched=? WHERE id=?", (time.time(), job["id"]))
             worker.pending = job["id"]
-            message = {"type": "dispatch", **dict(job)}
+            message = {"type": "dispatch", **dict(job), "recover_bindings": bool(job["recover_bindings"])}
             if job["id"] in self.sdk_contexts:
                 message["sdk_names"] = self.sdk_contexts[job["id"]]["names"]
             worker.enqueue(message)
@@ -448,12 +454,15 @@ class CodeMode:
 
     def submit(self, db, workspace, session, payload):
         source, label, timeout = payload.get("source"), payload.get("label"), payload.get("timeout_seconds")
+        recover_bindings = payload.get("recover_bindings", False)
         if not isinstance(source, str) or len(source.encode(errors="surrogatepass")) > MAX_SOURCE or any(0xD800 <= ord(c) <= 0xDFFF for c in source):
             raise ValueError("invalid_source")
         if label is not None and (not isinstance(label, str) or len(label) > 160):
             raise ValueError("invalid_label")
         if timeout is not None and (type(timeout) not in (int, float) or not 0 < timeout <= 3600):
             raise ValueError("invalid_timeout")
+        if type(recover_bindings) is not bool:
+            raise ValueError("invalid_recovery")
         row = db.execute("SELECT * FROM code_sessions WHERE workspace=? AND session=?", (workspace, session)).fetchone()
         if not row and payload.get("allow_create", True) is not True:
             raise ValueError("session_not_found")
@@ -477,9 +486,9 @@ class CodeMode:
             if not row:
                 db.execute("INSERT INTO code_sessions (workspace,session,epoch) VALUES (?,?,?)", (workspace, session, epoch))
             db.execute("""
-                INSERT INTO code_cells (id,workspace,session,epoch,source,label,previous,accepted,timeout,phase)
-                VALUES (?,?,?,?,?,?,?,?,?,'accepted')
-            """, (id, workspace, session, epoch, source, label, previous["id"] if previous else None, time.time(), timeout))
+                INSERT INTO code_cells (id,workspace,session,epoch,source,label,previous,accepted,timeout,recover_bindings,render_version,phase)
+                VALUES (?,?,?,?,?,?,?,?,?,?,2,'accepted')
+            """, (id, workspace, session, epoch, source, label, previous["id"] if previous else None, time.time(), timeout, recover_bindings))
         if payload.get("sdk_token"):
             self.sdk_contexts[id] = {"token": payload["sdk_token"], "conversation": payload.get("conversation"), "names": payload["sdk_names"],
                                      "count": 0, "last_seq": 0}
@@ -555,6 +564,11 @@ class CodeMode:
                 status = "cancelling"
             else:
                 status = "abandoned"
+        deadline_exceeded = cell["deadline"] is not None and (
+            cell["cancel_reason"] == "deadline" or (
+                status != "lost" and (cell["finished"] or current) >= cell["deadline"]
+            )
+        )
         return {"id": cell["id"], "session": session, "epoch": cell["epoch"], "current_epoch": state["epoch"],
                 "loss": json.loads(state["loss"]) if state["loss"] else None,
                 "previous": cell["previous"], "label": cell["label"], "source_head": cell["source"][:160],
@@ -562,13 +576,30 @@ class CodeMode:
                 "accepted_at": cell["accepted"], "dispatched_at": cell["dispatched"], "started_at": cell["started"],
                 "finished_at": cell["finished"], "cancel_requested_at": cell["cancel_requested"],
                 "cancel_reason": cell["cancel_reason"],
+                "deadline_exceeded": deadline_exceeded,
                 "elapsed_ms": max(0, round(((cell["finished"] or current) - cell["started"]) * 1000)) if cell["started"] else None,
                 "start_ack_overdue": status == "queued" and current - (cell["dispatched"] or cell["accepted"]) >= START_ACK_SECONDS,
                 "worker_last_message_at": worker.last_message if worker and worker.epoch == cell["epoch"] else None,
                 "outcome": json.loads(cell["outcome"]) if cell["outcome"] else None,
                 "log_bytes": cell["log_bytes"], "log_truncated": bool(cell["log_truncated"])}
 
-    def output_sections(self, cell):
+    def value_section(self, cell, value):
+        if value.get("kind") != "json":
+            return None
+        data = value["data"]
+        # A retained cursor must keep counting over the original rendering.
+        if cell["render_version"] >= 2:
+            if isinstance(data, str) and not re.search(r"[\ud800-\udfff]", data):
+                return "value (text)", data
+            if value.get("presentation") == "help" and isinstance(data, dict) and data.keys() <= {"description", "types"}:
+                description, types = data.get("description", ""), data.get("types")
+                if isinstance(description, str) and isinstance(types, str):
+                    text = f"{description}\n\n{types}" if description else types
+                    if not re.search(r"[\ud800-\udfff]", text):
+                        return "value (help)", text
+        return "value (JSON)", json.dumps(data, separators=(",", ":"))
+
+    def output_sections(self, cell, value_section):
         remaining = cell["log_bytes"]
         if remaining:
             with self.log_path(cell["workspace"], cell["id"]).open("rb") as file:
@@ -579,16 +610,16 @@ class CodeMode:
                     remaining -= len(line)
                     record = json.loads(line)
                     yield record["stream"], base64.b64decode(record["base64"], validate=True).decode(errors="replace")
-        outcome = cell["outcome"]
-        if outcome:
-            value = json.loads(outcome).get("value", {})
-            if value.get("kind") == "json":
-                yield "value (JSON)", json.dumps(value["data"], separators=(",", ":"))
+        if value_section is not None:
+            yield value_section
 
-    def project(self, db, workspace, cell, since, budget):
+    def project(self, db, workspace, cell, since, budget, *, diagnostics=False, submitted=False):
         row = db.execute("SELECT * FROM code_cells WHERE id=? AND workspace=?", (cell["id"], workspace)).fetchone()
+        outcome = cell["outcome"] or {}
+        value = outcome.get("value", {})
+        section = self.value_section(row, value)
         offset, sections, progress = 0, [], None
-        for kind, text in self.output_sections(row):
+        for kind, text in self.output_sections(row, section):
             end = offset + len(text)
             if kind == "progress":
                 progress = text[:160]
@@ -608,20 +639,31 @@ class CodeMode:
         if since > offset:
             raise ValueError("invalid_offset")
         next_since = since + sum(len(section["text"]) for section in sections)
-        outcome = cell["outcome"] or {}
-        if "value" in outcome:
-            outcome["value"].pop("data", None)
-        journal = db.execute("SELECT seq, name, state, result FROM code_sdk_calls WHERE cell=? ORDER BY seq DESC LIMIT 8", (cell["id"],))
+        if section:
+            value.pop("data", None)
+            value.pop("presentation", None)
+            if section[0] != "value (JSON)":
+                value["presentation"] = "text" if section[0] == "value (text)" else "help"
         pending = db.execute("SELECT COUNT(*) FROM code_sdk_calls WHERE cell=? AND state IN ('intent','unresolved')", (cell["id"],)).fetchone()[0]
-        return {"id": cell["id"], "session": cell["session"], "epoch": cell["epoch"], "current_epoch": cell["current_epoch"],
-                "loss": cell["loss"], "prev": cell["previous"], "status": cell["status"],
-                "label": cell["label"], "source_head": cell["source_head"], "ms": cell["elapsed_ms"],
-                "first_cell": not cell["previous"], "behind": cell["behind"], "start_ack_overdue": cell["start_ack_overdue"],
-                "worker_last_message_at": cell["worker_last_message_at"], "progress": progress,
-                "cancel_reason": cell["cancel_reason"], "runtime_unverified": cell.get("runtime_unverified", False),
-                "outcome": outcome or None, "log_truncated": cell["log_truncated"],
-                "next_since": next_since, "more": next_since < offset, "sections": sections,
-                "sdk_unresolved": pending, "sdk_recent": [{**dict(event), "result": json.loads(event["result"]) if event["result"] else None} for event in journal]}
+        header = {"id": cell["id"], "session": cell["session"], "epoch": cell["epoch"], "status": cell["status"],
+                  "next_since": next_since, "more": next_since < offset, "sections": sections}
+        optional = {"current_epoch": cell["current_epoch"] if cell["current_epoch"] != cell["epoch"] else None,
+                    "loss": cell["loss"], "prev": cell["previous"], "label": cell["label"], "ms": cell["elapsed_ms"],
+                    "first_cell": True if submitted and not cell["previous"] else None, "behind": cell["behind"],
+                    "start_ack_overdue": cell["start_ack_overdue"] or None, "progress": progress,
+                    "cancel_reason": cell["cancel_reason"], "deadline_exceeded": cell["deadline_exceeded"] or None,
+                    "runtime_unverified": cell.get("runtime_unverified"), "outcome": outcome or None,
+                    "log_truncated": cell["log_truncated"] or None, "sdk_unresolved": pending or None}
+        header.update({key: value for key, value in optional.items() if value is not None})
+        if diagnostics:
+            header.update({key: cell[key] for key in ("current_epoch", "phase", "accepted_at", "dispatched_at", "started_at",
+                          "finished_at", "cancel_requested_at", "source_head", "worker_last_message_at")})
+            header["sdk_unresolved"] = pending
+        if diagnostics or pending:
+            where = "" if diagnostics else " AND state IN ('intent','unresolved')"
+            journal = db.execute(f"SELECT seq, name, state, result FROM code_sdk_calls WHERE cell=?{where} ORDER BY seq DESC LIMIT 8", (cell["id"],))
+            header["sdk_recent"] = [{**dict(event), "result": json.loads(event["result"]) if event["result"] else None} for event in journal]
+        return header
 
     def action(self, workspace, action, payload):
         session, id = payload.get("session"), payload.get("id")
@@ -668,14 +710,14 @@ class CodeMode:
                         raise
                     status = "container_unavailable"
                 if projection:
-                    return {**self.reset_projection(db, workspace, session, affected, status), "shell_lost": shell_lost}
+                    return {**self.reset_projection(session, affected, status), "shell_lost": shell_lost}
                 return {"affected": affected}
             if action == "reset-interpreter":
                 worker = self.workers.get((workspace, session))
                 if worker:
                     self.stop_worker(workspace, worker)
                 affected = self.lose(workspace, "interpreter_reset", session)
-                return self.reset_projection(db, workspace, session, affected, "reset") if projection else {"affected": affected}
+                return self.reset_projection(session, affected, "reset") if projection else {"affected": affected}
             if action == "submit":
                 id = self.submit(db, workspace, session, payload)
             cell = self.observe(db, workspace, session, id)
@@ -711,14 +753,14 @@ class CodeMode:
                 cell = self.observe(db, workspace, session, id)
                 if runtime_unverified:
                     cell["runtime_unverified"] = True
-                return self.project(db, workspace, cell, since, budget)
+                return self.project(db, workspace, cell, since, budget, diagnostics=payload.get("diagnostics") is True,
+                                    submitted=action == "submit")
         return cell
 
-    def reset_projection(self, db, workspace, session, affected, status):
+    def reset_projection(self, session, affected, status):
         current = next(item for item in affected if item["session"] == session)
-        latest = self.observe(db, workspace, session, None)
-        return {"status": status, "session": session, "epoch": current["epoch"], "loss": current["loss"], "affected": affected,
-                "id": latest["id"], "prev": latest["previous"]}
+        summaries = [{key: value for key, value in item.items() if key != "loss" or item is not current} for item in affected]
+        return {"status": status, "session": session, "epoch": current["epoch"], "loss": current["loss"], "affected": summaries}
 
     def destroy(self, workspace):
         for worker in self.workspace_workers(workspace):

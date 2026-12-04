@@ -27,6 +27,33 @@ RUNNER = Path(__file__).with_name("server.py")
 
 
 class CodeModeJournalTest(unittest.TestCase):
+    def test_existing_string_cursor_keeps_its_original_rendering_after_ledger_upgrade(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ledger.sqlite3"
+
+            def connect():
+                connection = sqlite3.connect(path)
+                connection.row_factory = sqlite3.Row
+                return connection
+
+            logs = Path(directory) / "logs"
+            CodeMode(connect, logs, None, None, None).closed.set()
+            workspace, session = "WSR-test", "alpha"
+            with closing(connect()) as db, db:
+                db.execute("ALTER TABLE code_cells DROP COLUMN recover_bindings")
+                db.execute("ALTER TABLE code_cells DROP COLUMN render_version")
+                db.execute("INSERT INTO code_sessions (workspace,session,epoch) VALUES (?,?,1)", (workspace, session))
+                outcome = json.dumps({"status": "ok", "value": {"kind": "json", "persisted": True, "data": "🍊\n"}})
+                db.execute("""INSERT INTO code_cells (id,workspace,session,epoch,source,accepted,finished,phase,outcome)
+                              VALUES ('old',?,?,1,'code',0,1,'ok',?)""", (workspace, session, outcome))
+            runtime = CodeMode(connect, logs, None, None, None)
+            runtime.closed.set()
+            with closing(connect()) as db:
+                cell = runtime.observe(db, workspace, session, "old")
+                page = runtime.project(db, workspace, cell, 7, 100)
+                self.assertEqual([{"kind": "value (JSON)", "text": r'\udf4a\n"'}], page["sections"])
+                self.assertEqual(len(json.dumps("🍊\n")), page["next_since"])
+
     def test_dispatch_and_start_are_committed_at_the_transport_boundary(self):
         phases = []
         with tempfile.TemporaryDirectory() as directory:
@@ -174,10 +201,19 @@ class CodeModeAcceptance(unittest.TestCase):
                 self.assertEqual("π🍊", first["sections"][0]["text"])
                 self.assertEqual(2, first["next_since"])
                 self.assertTrue(first["more"])
-                self.assertEqual([{"id": 123}], first["sdk_recent"][0]["result"]["refs"])
+                for field in ("current_epoch", "loss", "source_head", "behind", "runtime_unverified", "sdk_unresolved", "sdk_recent"):
+                    self.assertNotIn(field, first)
                 rest = self.action(workspace, "observe", session=session, projection=True, id=first["id"], since=2, wait_seconds=0)
                 self.assertEqual([{"kind": "stdout", "text": "\n"}, {"kind": "value (JSON)", "text": '{"note":{"id":123}}'}], rest["sections"])
                 self.assertFalse(rest["more"])
+                self.assertNotIn("source_head", rest)
+                details = self.action(workspace, "observe", session=session, projection=True, diagnostics=True, id=first["id"], since=2)
+                self.assertEqual(rest["sections"], details["sections"])
+                self.assertEqual(0, details["sdk_unresolved"])
+                self.assertEqual([{"id": 123}], details["sdk_recent"][0]["result"]["refs"])
+                self.assertIn('console.log("π🍊")', details["source_head"])
+                self.assertEqual(sorted(details[field] for field in ("accepted_at", "dispatched_at", "started_at", "finished_at")),
+                                 [details[field] for field in ("accepted_at", "dispatched_at", "started_at", "finished_at")])
 
                 ambiguous = self.action(workspace, "submit", session=session, projection=True, allow_create=False,
                                         sdk_token="caller-token", sdk_names=["create_note"],
@@ -204,6 +240,70 @@ class CodeModeAcceptance(unittest.TestCase):
             finally:
                 callback.shutdown()
                 thread.join()
+
+    def test_projected_recovery_capture_help_and_history(self):
+        workspace = self.provision()
+        failing = self.submit(workspace, 'const sh1 = await sh("true")', wait_seconds=3)
+        self.assertEqual(["sh1"], failing["outcome"]["error"]["uninitialized_bindings"])
+        rejected = self.submit(workspace, 'const sh1 = await lb.sh("true")', wait_seconds=3)
+        self.assertEqual("compile", rejected["outcome"]["error"]["phase"])
+        self.assertIn("recover_bindings:true", rejected["outcome"]["error"]["message"])
+        fixed = self.submit(workspace, r'''const sh1 = await lb.sh("printf 'π🍊\n'; printf 'err\n' >&2; exit 7", {capture:true}); sh1''',
+                            recover_bindings=True, wait_seconds=3)
+        self.assertEqual({"exit_code": 7, "signal": None, "stdout": "π🍊\n", "stderr": "err\n", "stdout_truncated": False,
+                          "stderr_truncated": False}, self.value(fixed))
+        self.assertEqual({"exit_code": 0, "signal": None}, self.value(self.submit(workspace, 'lb.sh("true")', wait_seconds=3)))
+        capped = self.submit(workspace, '''const capped = await lb.sh("printf '%*s' 16383 ''; printf '🍊x'; printf 'ok' >&2", {capture:true});
+            [capped.stdout.length, capped.stdout_truncated, capped.stderr, capped.stderr_truncated]''', wait_seconds=3)
+        self.assertEqual([16383, True, "ok", False], self.value(capped))
+        paged = self.submit(workspace, '''const pages = ({before_id}) => before_id ? {notes:[3]} : {notes:[1, 2], next_before_id: 7};
+            [await Array.fromAsync(lb.paginate.items(pages, {}, "notes")), (await Array.fromAsync(lb.paginate(pages))).length]''', wait_seconds=3)
+        self.assertEqual([[1, 2, 3], 2], self.value(paged))
+
+        def wait(id=None, **options):
+            return self.action(workspace, "observe", projection=True, id=id, **options)
+
+        first = wait(fixed["id"])
+        self.assertEqual({"stdout": "π🍊\n", "stderr": "err\n"}, {s["kind"]: s["text"] for s in first["sections"] if s["kind"] in ("stdout", "stderr")})
+        text = self.submit(workspace, "sh1.stdout + sh1.stderr", wait_seconds=3)
+        chunks = wait(text["id"], max_chars=2)
+        self.assertEqual([{"kind": "value (text)", "text": "π🍊"}], chunks["sections"])
+        self.assertEqual(2, chunks["next_since"])
+        self.assertEqual([{"kind": "value (text)", "text": "\nerr\n"}], wait(text["id"], since=2)["sections"])
+        self.assertEqual("π🍊\nerr\n", self.value(text))
+        empty = self.submit(workspace, "''", wait_seconds=3)
+        self.assertEqual("text", wait(empty["id"])["outcome"]["value"]["presentation"])
+        odd = self.submit(workspace, r"'\ud800'", wait_seconds=3)
+        self.assertEqual([{"kind": "value (JSON)", "text": r'"\ud800"'}], wait(odd["id"])["sections"])
+        help_cell = self.submit(workspace, 'await lb.help("sh")', wait_seconds=3)
+        latest = wait()
+        self.assertEqual(help_cell["id"], latest["id"])
+        self.assertEqual(odd["id"], latest["prev"])
+        self.assertEqual("value (help)", latest["sections"][0]["kind"])
+        self.assertIn("\ndeclare namespace lb {\n", latest["sections"][0]["text"])
+        self.assertIn("capture: true", self.value(help_cell)["types"])
+        help_index = self.value(self.submit(workspace, "lb.help()", wait_seconds=3))
+        self.assertIn("AbortSignal", help_index["globals"])
+        self.assertNotIn("sh", help_index["globals"])
+        for name in ("signal", "fetch", "progress", "paginate", "help"):
+            helper = self.value(self.submit(workspace, f'await lb.help("{name}")', wait_seconds=3))
+            self.assertIn("namespace lb", helper["types"])
+        reset = self.action(workspace, "reset-interpreter", projection=True)
+        self.assertNotIn("id", reset)
+        self.assertNotIn("prev", reset)
+        self.assertNotIn("loss", reset["affected"][0])
+        self.assertIn("sh1", [entry["name"] for entry in reset["loss"]["last_known_bindings"]])
+        self.assertEqual(latest["sections"], wait(help_cell["id"])["sections"])
+
+    def test_synchronous_completion_after_deadline_retains_actual_outcome(self):
+        workspace = self.provision()
+        late = self.submit(workspace, "const end = Date.now() + 400; while (Date.now() < end) {} 42",
+                           timeout_seconds=0.1, wait_seconds=3)
+        self.assertEqual(42, self.value(late))
+        projected = self.action(workspace, "observe", projection=True, id=late["id"])
+        self.assertTrue(projected["deadline_exceeded"])
+        self.assertGreaterEqual(projected["ms"], 100)
+        self.assertNotIn("blocked_ms", projected)
 
     def provision(self, owner=1):
         row = self.request("/code-mode/workspaces", {"owner": owner})
@@ -316,7 +416,7 @@ class CodeModeAcceptance(unittest.TestCase):
 
     def test_cancel_tracked_shell_and_recover_an_interpreter_crash(self):
         workspace = self.provision()
-        waiting = self.submit(workspace, "let alive = 1; await lb.sh('echo began; exec sleep 30'); 0")
+        waiting = self.submit(workspace, "let alive = 1; await lb.sh('echo began; exec sleep 30', {capture:true}); 0")
         self.until(lambda: self.observe(workspace, waiting), lambda cell: cell["log_bytes"] > 0)
         self.action(workspace, "cancel", id=waiting["id"])
         stopped = self.observe(workspace, waiting, wait=3)

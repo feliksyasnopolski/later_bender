@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { createInterface } from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import { formatWithOptions } from 'node:util';
 import { Evaluator, describeError, encodeValue } from './evaluator.mjs';
 
@@ -9,6 +10,8 @@ const cells = new AsyncLocalStorage();
 const active = new Map();
 const pending = new Map();
 let toolNames = new Set();
+const helpResults = new WeakSet();
+const captureLimit = 16 * 1024;
 const write = process.stdout.write.bind(process.stdout);
 function send(message) {
   return write(`${JSON.stringify(message)}\n`);
@@ -47,20 +50,42 @@ function gate() {
   return current;
 }
 
-function sh(command) {
+function shellOutput(stream, name, capture) {
+  const buffer = capture ? Buffer.alloc(captureLimit) : null;
+  const decoder = new StringDecoder('utf8');
+  let bytes = 0;
+  stream.on('data', chunk => {
+    if (buffer && bytes < buffer.length) chunk.copy(buffer, bytes, 0, buffer.length - bytes);
+    bytes += chunk.length;
+    const text = decoder.write(chunk);
+    if (text) emitLog(name, text);
+  });
+  stream.on('end', () => {
+    const text = decoder.end();
+    if (text) emitLog(name, text);
+  });
+  return () => {
+    const truncated = bytes > buffer.length;
+    const prefix = buffer.subarray(0, Math.min(bytes, buffer.length));
+    return { [name]: truncated ? new StringDecoder('utf8').write(prefix) : prefix.toString('utf8'), [`${name}_truncated`]: truncated };
+  };
+}
+
+function sh(command, { capture = false } = {}) {
   const current = gate();
   if (typeof command !== 'string') throw new TypeError('sh requires a command string');
+  if (typeof capture !== 'boolean') throw new TypeError('sh capture must be boolean');
   return new Promise((resolve, reject) => {
     const child = spawn('/bin/bash', ['-c', command], { stdio: ['ignore', 'pipe', 'pipe'] });
     const abort = () => child.kill('SIGKILL');
     current.addEventListener('abort', abort, { once: true });
-    child.stdout.setEncoding('utf8').on('data', text => emitLog('stdout', text));
-    child.stderr.setEncoding('utf8').on('data', text => emitLog('stderr', text));
+    const stdout = shellOutput(child.stdout, 'stdout', capture);
+    const stderr = shellOutput(child.stderr, 'stderr', capture);
     child.on('error', reject);
     child.on('close', (code, terminatingSignal) => {
       current.removeEventListener('abort', abort);
       if (current.aborted) reject(current.reason);
-      else resolve({ exit_code: code, signal: terminatingSignal });
+      else resolve({ exit_code: code, signal: terminatingSignal, ...(capture ? { ...stdout(), ...stderr() } : {}) });
     });
   });
 }
@@ -123,8 +148,56 @@ async function* paginate(method, args = {}) {
   }
 }
 
-const lb = { get signal() { return signal(); }, sh, paginate,
-  help: name => name === undefined ? { tools: [...toolNames], helpers: ['signal', 'sh', 'fetch', 'progress', 'paginate', 'help'], hint: 'await lb.help(name) returns tool usage and generated TypeScript.' } : sdk('$help', { name }),
+paginate.items = async function* (method, args, key) {
+  if (typeof key !== 'string') throw new TypeError('Pass the page array key');
+  for await (const page of paginate(method, args)) {
+    if (!Object.hasOwn(page, key) || !Array.isArray(page[key])) throw new TypeError(`Page has no array at ${key}`);
+    yield* page[key];
+  }
+};
+Object.freeze(paginate);
+
+const helperHelp = Object.freeze({
+  sh: { description: 'Run Bash and stream both logs. Optional capture returns UTF-8 prefixes (16 KiB per stream) and truncation flags, independently of the cell log limit.', types: `
+type ShellExit = { exit_code: number | null; signal: string | null };
+type ShellCapture = { stdout: string; stderr: string; stdout_truncated: boolean; stderr_truncated: boolean };
+declare namespace lb {
+  function sh(command: string, options: { capture: true }): Promise<ShellExit & ShellCapture>;
+  function sh(command: string, options?: { capture?: boolean }): Promise<ShellExit & Partial<ShellCapture>>;
+}`.trim() },
+  fetch: { description: 'Node fetch with the cell cancellation signal combined with any caller signal.', types: 'declare namespace lb { function fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>; }' },
+  signal: { description: 'AbortSignal for the current cell. Cancellation is cooperative.', types: 'declare namespace lb { const signal: AbortSignal; }' },
+  progress: { description: 'Append a progress message to the cell log.', types: 'declare namespace lb { function progress(message: unknown): void; }' },
+  paginate: { description: 'Iterate pages through next_cursor or next_before_id. Use lb.paginate.items(method, args, "array_key") to iterate the items.', types: `
+type PageMethod<A, P> = string | ((args: A) => Promise<P>);
+declare namespace lb {
+  function paginate<A, P>(method: PageMethod<A, P>, args?: A): AsyncGenerator<P>;
+  namespace paginate {
+    function items<A, T>(method: PageMethod<A, Record<string, unknown>>, args: A, key: string): AsyncGenerator<T>;
+  }
+}`.trim() },
+  help: { description: 'Find tools, helpers and runtime globals, or get documentation for one lb member.', types: `
+declare namespace lb {
+  function help(): { tools: string[]; helpers: string[]; globals: string[]; hint: string };
+  function help(name: string): Promise<{ description?: string; types: string }>;
+}`.trim() },
+});
+
+function help(name) {
+  if (name === undefined) return { tools: [...toolNames], helpers: Object.keys(helperHelp), globals: Object.keys(globals),
+    hint: 'Use the lb prefix for tools and helpers (lb.sh, lb.fetch, etc.). Await lb.help(name) for usage and TypeScript. Standard JavaScript built-ins are also available.' };
+  if (typeof name !== 'string') throw new TypeError('Pass an LB tool or helper name');
+  const helper = Object.hasOwn(helperHelp, name) ? helperHelp[name] : null;
+  const response = helper ? Promise.resolve({ ...helper }) : sdk('$help', { name });
+  const documented = response.then(result => {
+    helpResults.add(result);
+    return result;
+  });
+  documented.catch(() => {});
+  return documented;
+}
+
+const lb = { get signal() { return signal(); }, sh, paginate, help,
   fetch: (url, options) => {
     const current = gate();
     const signals = [current, options?.signal ?? url?.signal].filter(Boolean);
@@ -141,15 +214,16 @@ function installMethods(names) {
 }
 
 const require = createRequire(`${process.cwd()}/cell.cjs`);
-const evaluator = new Evaluator({
+const globals = {
   console: Object.freeze({ log: (...args) => log('stdout', args), error: (...args) => log('stderr', args),
     warn: (...args) => log('stderr', args) }),
   require, Buffer, URL, URLSearchParams, AbortController, AbortSignal,
   setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate, queueMicrotask,
   lb, LbError,
-});
+};
+const evaluator = new Evaluator(globals);
 
-async function evaluate({ id, source, sdk_names: names }) {
+async function evaluate({ id, source, sdk_names: names, recover_bindings: recoverBindings }) {
   const cell = { id, controller: new AbortController(), logBytes: 0, logTruncated: false, seq: 0, requests: new Map() };
   active.set(id, cell);
   await cells.run(cell, async () => {
@@ -157,13 +231,21 @@ async function evaluate({ id, source, sdk_names: names }) {
     let result;
     try {
       if (names) installMethods(names);
-      compiled = evaluator.compile(source, id);
+      compiled = evaluator.compile(source, id, { recoverBindings });
       const value = await compiled.run();
-      result = { status: 'ok', value: encodeValue(value) };
+      const encoded = encodeValue(value);
+      if (encoded.persisted && helpResults.has(value)) encoded.presentation = 'help';
+      result = { status: 'ok', value: encoded };
     } catch (error) {
       const location = describeError(error, id, compiled?.shifted);
       const failure = error instanceof LbError ? { phase: 'lb_tool', code: error.code, retryable: error.retryable } : { phase: compiled ? 'runtime' : 'compile' };
       result = { status: 'error', error: { ...failure, ...location } };
+      const recoverable = compiled?.recoverableNames() ?? [];
+      if (recoverable.length) {
+        result.error.uninitialized_bindings = recoverable.slice(0, 16).map(name => name.length <= 80 ? name : `${name.slice(0, 80)}…`);
+        if (recoverable.length > 16) result.error.uninitialized_bindings_truncated = true;
+        result.error.recovery = 'After checking prior effects, redeclare only uninitialized names with recover_bindings:true; use lb.sh, lb.fetch, etc. Existing closures keep their lexical bindings.';
+      }
     }
     active.delete(id);
     for (const respond of cell.requests.values()) {

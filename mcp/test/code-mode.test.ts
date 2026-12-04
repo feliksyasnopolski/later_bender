@@ -21,7 +21,7 @@ test("Code Mode resolves only approved host metadata and keeps the granular MCP 
       assert.equal(key, bridgeKey);
       observed.push(payload);
       if (payload.action === "cancel") throw new ApiError("code_mode_unavailable", 503, "Runner unavailable");
-      return { session: payload.session, status: "ok", sections: [{ kind: "value (JSON)", text: "42" }] };
+      return { session: payload.session, status: "ok", sections: [{ kind: "value (text)", text: "🍊\n42" }] };
     };
     api.readScratchpad = async () => ({ scratchpad: conversation ?? "unbound" });
     api.getTask = async ref => {
@@ -61,13 +61,15 @@ test("Code Mode resolves only approved host metadata and keeps the granular MCP 
     for (const token of ["custom", "other"]) {
       assert.equal(header(await call(token, "js_run", { code: "1" }, anthropic)).error.code, "no_session_identity");
     }
-    const first = await call("owner", "js_run", { code: "42", wait_s: 0 }, anthropic);
+    const first = await call("owner", "js_run", { code: "42", wait_s: 0, recover_bindings: true }, anthropic);
     const implicit = header(first).session;
     assert.equal(first.structuredContent, undefined);
-    assert.match(first.content[1].text, /42/);
+    assert.equal(first.content[1].text, "value (text)\n🍊\n42");
     assert.equal(observed[0].conversation, "same");
     assert.equal(observed[0].wait_seconds, 0);
-    assert.equal(header(await call("owner", "js_wait", {}, anthropic)).session, implicit);
+    assert.equal(observed[0].recover_bindings, true);
+    assert.equal(header(await call("owner", "js_wait", { diagnostics: true }, anthropic)).session, implicit);
+    assert.equal(observed[1].diagnostics, true);
     assert.notEqual(header(await call("openai", "js_run", { code: "42" }, { "openai/session": "same" })).session, implicit);
     const explicit = header(await call("custom", "js_run", { session: "new", code: "42" })).session;
     assert.notEqual(explicit, implicit);

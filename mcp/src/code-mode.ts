@@ -15,7 +15,7 @@ const outputOptions = {
   max_chars: z.number().int().min(1).max(16384).optional(),
 };
 const orientation =
-  "Use await lb.<tool>({...}), lb.help() for names or await lb.help(name) for types and usage. Console and lb.progress() are cell logs. Bindings live until the interpreter is lost or reset; save irreplaceable state explicitly. Use js_wait with the cell id and next_since to read retained output. A lost response is not a reason to run the cell again.";
+  "Use the lb prefix for tools and helpers (lb.sh, lb.fetch, etc.). lb.help() lists tools, helpers and runtime globals; await lb.help(name) gives usage and types. Bindings live until interpreter loss or reset; save irreplaceable state explicitly. Use js_wait for the latest retained cell, follow prev for history, and pass next_since as since for more output. Use diagnostics:true for source previews and SDK reconciliation. Inspect the ledger after a lost response before retrying.";
 
 export function bridgeAuthorized(key: string | undefined) {
   const expected = process.env.LB_CODE_MODE_BRIDGE_KEY;
@@ -144,7 +144,7 @@ export function registerCodeModeTools(
     "js_run",
     {
       description:
-        'Run a new persistent JavaScript cell with the authenticated lb SDK. Use session:"new" without host identity. wait_s observes for up to 5s (default 1s, 0 returns a ref); timeout_s is a separate cooperative deadline after start. Calls are never replayed.',
+        'Run a new persistent JavaScript cell with the authenticated lb SDK. Use session:"new" without host identity. wait_s observes for up to 5s (default 1s, 0 returns a ref); timeout_s is a separate cooperative deadline after start. recover_bindings permits replacing uninitialized names from settled failed cells; check prior effects before submitting corrected code. Calls are never replayed.',
       inputSchema: z.strictObject({
         session: z.union([sessionRef, z.literal("new")]).optional(),
         code: z
@@ -153,16 +153,26 @@ export function registerCodeModeTools(
           .refine((code) => Buffer.byteLength(code) <= 65536),
         label: z.string().max(160).optional(),
         timeout_s: z.number().positive().max(3600).optional(),
+        recover_bindings: z.boolean().optional(),
         ...outputOptions,
       }),
     },
-    ({ session, code, label, timeout_s, wait_s, max_chars }) =>
+    ({
+      session,
+      code,
+      label,
+      timeout_s,
+      wait_s,
+      max_chars,
+      recover_bindings,
+    }) =>
       invoke("submit", session, {
         source: code,
         label,
         timeout_seconds: timeout_s,
         wait_seconds: wait_s,
         max_chars,
+        recover_bindings,
       }),
   );
 
@@ -170,7 +180,7 @@ export function registerCodeModeTools(
     "js_wait",
     {
       description:
-        "Observe an existing cell (default latest); use next_since as since to read logs and spilled values. cancel requests cooperative cancellation; abandoned code can still run. wait_s is observation only (default 1s, max 5s).",
+        "Observe a retained cell (default latest, follow prev for history); use next_since as since for more output. diagnostics adds source, execution timing and SDK journal details. cancel requests cooperative cancellation; abandoned code can still run. wait_s is observation only (default 1s, max 5s).",
       inputSchema: z.strictObject({
         session: sessionRef.optional(),
         id: cellRef.optional(),
@@ -181,15 +191,17 @@ export function registerCodeModeTools(
           .max(4 * 1024 * 1024)
           .optional(),
         cancel: z.boolean().optional(),
+        diagnostics: z.boolean().optional(),
         ...outputOptions,
       }),
     },
-    ({ session, id, since, cancel, wait_s, max_chars }) =>
+    ({ session, id, since, cancel, wait_s, max_chars, diagnostics }) =>
       invoke(cancel ? "cancel" : "observe", session, {
         id,
         since,
         wait_seconds: wait_s,
         max_chars,
+        diagnostics,
       }),
   );
 

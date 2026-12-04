@@ -84,22 +84,42 @@ projectPage
 ```
 
 `js_wait` defaults to the latest cell in its session. Use its `id` for a stable
-reference and feed `next_since` back as `since` to page committed output. The
-cursor counts Unicode code points in the concatenated section bodies: logs
-in append order, followed by any persisted JSON value. Sections identify the
-stream (or `value (JSON)`); concatenate value segments before parsing. `more`
+reference and follow `prev` to inspect earlier retained cells. `diagnostics:true`
+adds the source preview, committed phase timestamps, latest worker message time
+when available, and recent SDK journal entries. Feed `next_since` back as
+`since` to page committed output. The cursor counts Unicode code points in the
+concatenated section bodies: logs
+in append order, followed by any rendered value. `value (text)` is raw text;
+`value (help)` is raw usage and TypeScript. `value (JSON)` holds structured data;
+concatenate its segments before parsing. Empty strings have
+`outcome.value.presentation:"text"` with no value body. JS strings with lone
+surrogates use JSON escaping so the text transport preserves them. Previously
+retained cells keep their original JSON rendering and offsets. `more`
 means more output is already available. A running cell can append output after
 `more:false`. The text-only response starts with a JSON header. `max_chars`
 bounds section bodies (default 4,000, max 16,384), plus a bounded header and
 section count. Output above the per-cell spill cap is explicitly discarded.
 
-`lb.help()` lists operations and helpers; `await lb.help("get_task")` returns
-the tool description and TypeScript declarations from MCP's input and output
-schemas. Operations with no output schema have `unknown` output, and open
+All LB tools and helpers use the `lb` prefix. `lb.help()` lists operations,
+helpers, and injected globals: `lb`, `LbError`, `console` (`log`, `error`,
+`warn`), `require`, `Buffer`, `URL`, `URLSearchParams`, `AbortController`,
+`AbortSignal`, `setTimeout`/`clearTimeout`, `setInterval`/`clearInterval`,
+`setImmediate`/`clearImmediate`, and `queueMicrotask`. Standard JavaScript
+built-ins are also available. `await lb.help("sh")`
+documents the shell helper. `await lb.help("get_task")` returns the tool
+description and TypeScript declarations from MCP's input and output schemas.
+Both return JavaScript objects with `description` and `types`; returning that
+object directly from a cell renders the documentation as text. Operations with
+no output schema have `unknown` output, and open
 portions of existing schemas stay open. Methods use the same argument objects,
 business rules and responses as granular tools, with the MCP envelope removed.
 Use `for await (const page of lb.paginate(lb.list_tasks, { project }))` to
-consume cursor-based pages. `LbError` has `code`, `message` and `retryable`;
+consume cursor-based pages, or
+`for await (const task of lb.paginate.items(lb.list_tasks, { project }, "tasks"))`
+to consume the array items. `lb.sh(command, {capture:true})` streams stdout and
+stderr as usual and also returns UTF-8 prefixes (up to 16 KiB per stream) in
+`stdout` and `stderr`, with per-stream truncation flags. `LbError` has `code`,
+`message` and `retryable`;
 retryable is a hint, never a replay instruction. Await SDK calls in the cell
 that initiated them. A pending call handle rejects if that cell settles, and
 the underlying operation may still have an effect. SDK arguments/replies are
@@ -118,7 +138,16 @@ without changing the host CLI environment.
   are rejected. Blocks and loop `let` declarations stay local. The final
   expression is the result (including promise settlement); statements without
   a final expression return `undefined`. Use `require` or dynamic `import`.
-  A failing cell can leave some of its declarations uninitialized until reset.
+  A failing cell can leave declarations uninitialized. After checking for prior
+  effects, submit corrected code with `recover_bindings:true` and redeclare
+  only the uninitialized names you want to recover. For example, after
+  `const sh1 = await sh("true")` fails, submit `const sh1 = await lb.sh("true")`
+  with that option. It only permits replacement of names from settled failed
+  cells that still throw on read. Later global lookups see the replacement;
+  escaped closures that captured the original lexical declaration keep it and
+  will still hit the TDZ. Active reservations and initialized names are never
+  replaced. A compile error publishes no bindings. Recovery does not undo
+  effects or automatically rerun source.
   Cell starts are ordered; async continuations can interleave. The native Node
   REPL probe exposed a post-`await` `let` as `undefined` while suspended. Hoisting
   into a shared object also loses that distinction. Acorn finds declarations
@@ -136,18 +165,22 @@ without changing the host CLI environment.
   (default 1s); provisioning, locking and transport overhead are separate.
   Claude.ai transport calibration is LB-139. The two-second queued indicator
   is a start-ack threshold. The worker emits a heartbeat when its event loop
-  can run. Deadlines and cancel
-  requests signal the cell cooperatively. `cancelling` and `abandoned` are
-  nonterminal; a cell that later settles reports its actual result. The
+  can run. Deadlines and cancel requests signal the cell cooperatively.
+  `cancelling` and `abandoned` are nonterminal; a cell that later settles reports
+  its actual result. The
+  `deadline_exceeded` flag is based on the supervisor's deadline and recorded
+  timing; a synchronous cell can still finish with `ok` after its deadline.
+  Heartbeats and start acknowledgments do not measure event-loop blocked time.
   `lb.signal`, `lb.sh`, `lb.fetch`, `lb.progress` and the SDK use per-cell
   async context. Cancellation signals the tracked shell child without killing
   the interpreter. Raw Node effects, grandchildren, and detached callbacks
   may outlive the cell; no claim is made that cancellation undoes effects.
   The host also gates SDK dispatch against the durable cell. It journals
   operation name and an argument digest before dispatch, and result identifiers
-  or a reported error before delivering the result. Inspect `sdk_unresolved`
-  and `sdk_recent` after an interrupted request. An in-flight operation can
-  commit even if the cell is cancelled or the callback is lost. No call is
+  or a reported error before delivering the result. Unresolved calls are shown
+  when present; use `js_wait({diagnostics:true})` to see recent resolved calls
+  as well. An in-flight operation can commit even if the cell is cancelled or
+  the callback is lost. No call is
   automatically retried; with a lost `session:"new"` response, even its generated
   session ref may be unknown to a client without authenticated host identity.
 - Completed values and the last-known binding manifest commit in the same
@@ -157,7 +190,9 @@ without changing the host CLI environment.
   The manifest estimates only primitive sizes; it never restores the heap.
 - SQLite uses `synchronous=FULL`. Log spill files are fsynced before their
   durable byte cursor commits; uncommitted tails are inaccessible. Both live
-  under host `WORKSPACE_STORAGE` outside the Docker mounts. User files in
+  under host `WORKSPACE_STORAGE` outside the Docker mounts. The cell history
+  and committed output are available through `js_wait`; there is no `/lb/exec`
+  mount or filesystem index of sessions. User files in
   `/workspace/shared` and session working directories in `/workspace/work`
   use the existing host bind mount. They survive container replacement on
   the same storage. File flush behavior is up to the writing program; loss of

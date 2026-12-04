@@ -6,6 +6,55 @@ const ref = 'CELL-729fde09cc1e5494219687be';
 const evaluate = (vm, source) => vm.compile(source, ref).run();
 const plain = value => encodeValue(value).data;
 
+test('a failed initializer can be explicitly retried without repairing old lexical closures', async () => {
+  const vm = new Evaluator({ lb: { sh: async () => ({ exit_code: 0 }) } });
+  await evaluate(vm, 'let effect = 0');
+  await assert.rejects(evaluate(vm, 'effect++; const old = () => sh1; const sh1 = await sh("true"); const other = 1'), /sh is not defined/);
+  assert.throws(() => vm.compile('const sh1 = await lb.sh("true")', ref), /Binding already exists: sh1/);
+  assert.equal(await vm.compile('const sh1 = await lb.sh("true"); const other = 2; sh1.exit_code + other', ref,
+    { recoverBindings: true }).run(), 2);
+  assert.equal(await evaluate(vm, 'sh1.exit_code'), 0);
+  assert.equal(await evaluate(vm, 'effect'), 1);
+  await assert.rejects(evaluate(vm, 'old()'), { name: 'ReferenceError' });
+  assert.throws(() => vm.compile('const old = 1', ref, { recoverBindings: true }), /Binding already exists: old/);
+});
+
+test('only settled failures can release names, including partial destructuring after await', async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  const vm = new Evaluator({ pause: promise });
+  const retry = { recoverBindings: true };
+  const failed = vm.compile(`
+    const readLocal = () => second;
+    await pause;
+    const [first, second = (() => { throw Error('initializer failed'); })()] = [1];
+    const third = 3;
+  `, ref);
+  const pending = failed.run();
+  assert.throws(() => vm.compile('const second = 2', ref, retry), /Binding already exists: second/);
+  assert.deepEqual(failed.recoverableNames(), []);
+  await evaluate(vm, 'const readGlobal = () => second');
+  resolve();
+  await assert.rejects(pending, /initializer failed/);
+  assert.deepEqual(failed.recoverableNames(), ['second', 'third']);
+  assert.throws(() => vm.compile('const second = 2; const first = 0', ref, retry), /Binding already exists: first/);
+  assert.throws(() => vm.compile('const second = 2; const third =', ref, retry), SyntaxError);
+  await assert.rejects(evaluate(vm, 'readGlobal()'), { name: 'ReferenceError' });
+  const stale = vm.compile('const second = 100', ref, retry);
+  assert.equal(await vm.compile('let second = 2; const third = 3; first + second + third', ref, retry).run(), 6);
+  await assert.rejects(stale.run(), /Binding already exists: second/);
+  assert.equal(await evaluate(vm, 'second = 4; readGlobal()'), 4);
+  await assert.rejects(evaluate(vm, 'readLocal()'), { name: 'ReferenceError' });
+});
+
+test('a later rejected result does not make initialized bindings recoverable', async () => {
+  const vm = new Evaluator();
+  const failed = vm.compile('const done = 1; Promise.reject(Error("result rejected"))', ref);
+  await assert.rejects(failed.run(), /result rejected/);
+  assert.deepEqual(failed.recoverableNames(), []);
+  assert.throws(() => vm.compile('const done = 2', ref, { recoverBindings: true }), /Binding already exists: done/);
+  assert.equal(await evaluate(vm, 'done'), 1);
+});
+
 test('overlapping cells see live initialized bindings, native TDZ, and stable closures', async () => {
   const { promise, resolve } = Promise.withResolvers();
   const vm = new Evaluator({ pause: promise });

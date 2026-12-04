@@ -27,6 +27,15 @@ function collectVars(node, bindings) {
   }
 }
 
+function initialized(binding) {
+  try {
+    binding.get();
+    return true;
+  } catch {
+    return false; // The generated getter only reads the native lexical binding.
+  }
+}
+
 export class Evaluator {
   #context;
   #bindings = new Map();
@@ -36,7 +45,7 @@ export class Evaluator {
     Object.assign(this.#context, globals);
   }
 
-  compile(source, ref) {
+  compile(source, ref, { recoverBindings = false } = {}) {
     const tokens = [];
     const ast = parse(source, { ecmaVersion: 'latest', sourceType: 'module', locations: true, preserveParens: true, onToken: tokens });
     const bindings = new Map();
@@ -51,10 +60,20 @@ export class Evaluator {
       }
       collectVars(node, bindings);
     }
-    if (this.#bindings.size + bindings.size > 512) throw new SyntaxError('Interpreter binding limit exceeded');
-    for (const [name, loc] of bindings) {
-      if (Object.hasOwn(this.#context, name)) throw Object.assign(new SyntaxError(`Binding already exists: ${name}`), { loc });
-    }
+    const validate = () => {
+      let total = this.#bindings.size;
+      for (const [name, loc] of bindings) {
+        const existing = this.#bindings.get(name);
+        if (!existing) total++;
+        if (!Object.hasOwn(this.#context, name)) continue;
+        const recoverable = existing?.owner.failed && !initialized(existing);
+        if (recoverBindings && recoverable) continue;
+        const hint = recoverable ? '. Use recover_bindings:true to retry this uninitialized name after checking for prior effects.' : '';
+        throw Object.assign(new SyntaxError(`Binding already exists: ${name}${hint}`), { loc });
+      }
+      if (total > 512) throw new SyntaxError('Interpreter binding limit exceeded');
+    };
+    validate();
 
     let register = '__registerCell';
     while (tokens.some(({ value }) => typeof value === 'string' && value.startsWith(register))) register += '_';
@@ -75,17 +94,43 @@ export class Evaluator {
     const script = new vm.Script(`(${register})=>{ 'use strict'; return (async()=>{\n${registration.join('')}\n${source}\n})(); }`, {
       filename: ref, lineOffset: -2, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
     });
+    let owner;
     return {
       shifted,
-      run: () => script.runInContext(this.#context)((name, get, set) => {
-        this.#bindings.set(name, get);
-        Object.defineProperty(this.#context, name, { get, set, enumerable: true });
-      }),
+      recoverableNames: () => {
+        if (!owner?.failed) return [];
+        return [...bindings.keys()].filter(name => {
+          const binding = this.#bindings.get(name);
+          return binding?.owner === owner && !initialized(binding);
+        });
+      },
+      run: async () => {
+        validate();
+        const running = { failed: false };
+        owner = running;
+        try {
+          return await script.runInContext(this.#context)((name, get, set) => {
+            if (!this.#bindings.has(name)) {
+              Object.defineProperty(this.#context, name, {
+                get: () => this.#bindings.get(name).get(),
+                set: value => this.#bindings.get(name).set(value),
+                enumerable: true,
+              });
+            }
+            // Only later global lookups use this slot. An escaped closure's
+            // original lexical declarations keep their V8 identity and TDZ.
+            this.#bindings.set(name, { get, set, owner: running });
+          });
+        } catch (error) {
+          running.failed = true;
+          throw error;
+        }
+      },
     };
   }
 
   manifest() {
-    return [...this.#bindings].map(([name, get]) => {
+    return [...this.#bindings].map(([name, { get }]) => {
       try {
         const value = get();
         return { name, initialized: true, approximate_bytes: approximateBytes(value) };
