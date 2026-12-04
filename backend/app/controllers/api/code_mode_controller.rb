@@ -4,7 +4,7 @@ module Api
 
     before_action :authenticate_bridge!, prepend: true
 
-    RUNNER_VALIDATION = %w[invalid_source invalid_label invalid_timeout invalid_wait invalid_offset invalid_projection invalid_cell_id invalid_recovery].freeze
+    RUNNER_VALIDATION = %w[invalid_source invalid_label invalid_timeout invalid_wait invalid_offset invalid_projection invalid_cell_id invalid_recovery invalid_loss_marker].freeze
     RUNNER_NOT_FOUND = %w[workspace_not_found session_not_found cell_not_found].freeze
     RUNNER_CAPACITY = %w[session_limit cell_limit].freeze
 
@@ -17,7 +17,7 @@ module Api
       action = input["action"]
       return error_response("validation_failed", "Invalid Code Mode action", 422) unless (WorkspaceCodeMode::ACTIONS - [ "log" ]).include?(action)
 
-      payload = input.slice("session", "id", "source", "label", "timeout_seconds", "wait_seconds", "since", "max_chars", "allow_create", "recover_bindings", "diagnostics")
+      payload = input.slice("session", "id", "source", "label", "timeout_seconds", "wait_seconds", "since", "max_chars", "allow_create", "recover_bindings", "diagnostics", "seen_loss")
       payload["projection"] = true
       if action == "submit"
         payload["sdk_token"] = request.headers["Authorization"].split.last

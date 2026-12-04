@@ -5,6 +5,7 @@ import { ApiError, LaterBenderApi } from "../src/api.js";
 import { createApp } from "../src/server.js";
 
 const bridgeKey = "test-internal-key";
+const lossMarker = "a".repeat(64);
 
 test("Code Mode resolves only approved host metadata and keeps the granular MCP and SDK on the authenticated API", async () => {
   const config = {
@@ -21,7 +22,13 @@ test("Code Mode resolves only approved host metadata and keeps the granular MCP 
       assert.equal(key, bridgeKey);
       observed.push(payload);
       if (payload.action === "cancel") throw new ApiError("code_mode_unavailable", 503, "Runner unavailable");
-      return { session: payload.session, status: "ok", sections: [{ kind: "value (text)", text: "🍊\n42" }] };
+      return {
+        session: payload.session,
+        status: "ok",
+        ...(observed.length === 1 ? { first_cell: true } : {}),
+        ...(payload.diagnostics ? { loss: { reason: "supervisor_restarted", epoch: 1, marker: lossMarker } } : {}),
+        sections: [{ kind: "value (text)", text: "🍊\n42" }],
+      };
     };
     api.readScratchpad = async () => ({ scratchpad: conversation ?? "unbound" });
     api.getTask = async ref => {
@@ -64,21 +71,33 @@ test("Code Mode resolves only approved host metadata and keeps the granular MCP 
     const first = await call("owner", "js_run", { code: "42", wait_s: 0, recover_bindings: true }, anthropic);
     const implicit = header(first).session;
     assert.equal(first.structuredContent, undefined);
-    assert.equal(first.content[1].text, "value (text)\n🍊\n42");
+    assert.equal(header(first).first_cell, undefined);
+    assert.match(first.content[1].text, /Use the lb prefix/);
+    assert.equal(first.content[2].text, "value (text)\n🍊\n42");
     assert.equal(observed[0].conversation, "same");
     assert.equal(observed[0].wait_seconds, 0);
     assert.equal(observed[0].recover_bindings, true);
-    assert.equal(header(await call("owner", "js_wait", { diagnostics: true }, anthropic)).session, implicit);
+    const diagnostics = header(await call("owner", "js_wait", { diagnostics: true, seen_loss: lossMarker }, anthropic));
+    assert.equal(diagnostics.session, implicit);
+    assert.deepEqual(diagnostics.loss, { reason: "supervisor_restarted", epoch: 1, marker: lossMarker });
     assert.equal(observed[1].diagnostics, true);
+    assert.equal(observed[1].seen_loss, lossMarker);
+    assert.equal(observed[1].wait_seconds, undefined);
     assert.notEqual(header(await call("openai", "js_run", { code: "42" }, { "openai/session": "same" })).session, implicit);
     const explicit = header(await call("custom", "js_run", { session: "new", code: "42" })).session;
     assert.notEqual(explicit, implicit);
     assert.equal(header(await call("custom", "js_wait", { session: explicit, cancel: true })).error.code, "code_mode_unavailable");
     const count = observed.length;
-    for (const args of [{ code: "x", user_id: 3 }, { code: "x", wait_s: 6 }, { code: "🥨".repeat(17000) }]) {
+    for (const args of [{ code: "x", user_id: 3 }, { code: "x", wait_s: 46 }, { code: "x", seen_loss: "bad" }, { code: "🥨".repeat(17000) }]) {
       assert.equal((await call("owner", "js_run", args, anthropic)).isError, true);
     }
-    assert.equal(observed.length, count);
+    assert.equal((await call("owner", "js_wait", { wait_s: 45.01 }, anthropic)).isError, true);
+    await call("owner", "js_run", { code: "x", wait_s: 6, seen_loss: lossMarker }, anthropic);
+    assert.equal(observed.at(-1)?.wait_seconds, 6);
+    assert.equal(observed.at(-1)?.seen_loss, lossMarker);
+    await call("owner", "js_wait", { wait_s: 45, diagnostics: true }, anthropic);
+    assert.equal(observed.at(-1)?.wait_seconds, 45);
+    assert.equal(observed.length, count + 2);
 
     async function sdk(token: string, name: string, args: object, key = bridgeKey) {
       const response = await fetch(`${base}/internal/code-mode/sdk`, {

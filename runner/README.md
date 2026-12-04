@@ -84,9 +84,11 @@ projectPage
 ```
 
 `js_wait` defaults to the latest cell in its session. Use its `id` for a stable
-reference and follow `prev` to inspect earlier retained cells. `diagnostics:true`
-adds the source preview, committed phase timestamps, latest worker message time
-when available, and recent SDK journal entries. Feed `next_since` back as
+reference. New submissions include `prev` when there is a predecessor; on
+`js_wait`, request `diagnostics:true` and follow `prev` to inspect earlier
+retained cells. Diagnostics includes the latest loss, source preview, committed
+phase timestamps, latest worker message time when available, and recent SDK
+journal entries. Feed `next_since` back as
 `since` to page committed output. The cursor counts Unicode code points in the
 concatenated section bodies: logs
 in append order, followed by any rendered value. `value (text)` is raw text;
@@ -96,7 +98,9 @@ concatenate its segments before parsing. Empty strings have
 surrogates use JSON escaping so the text transport preserves them. Previously
 retained cells keep their original JSON rendering and offsets. `more`
 means more output is already available. A running cell can append output after
-`more:false`. The text-only response starts with a JSON header. `max_chars`
+`more:false`. The text-only response starts with a JSON header. The top-level
+`status` is authoritative; common responses omit a duplicate `outcome.status`.
+`max_chars`
 bounds section bodies (default 4,000, max 16,384), plus a bounded header and
 section count. Output above the per-cell spill cap is explicitly discarded.
 
@@ -161,9 +165,12 @@ without changing the host CLI environment.
   `lost, ran:false`; unresolved dispatched or started cells are
   `lost, ran:"unknown"`. `started` means permission was committed, so a crash
   immediately after that commit is still ambiguous.
-- Waiting only observes. The runner's local HTTP observation window is 0–5s
-  (default 1s); provisioning, locking and transport overhead are separate.
-  Claude.ai transport calibration is LB-139. The two-second queued indicator
+- `wait_s` on `js_run` and `js_wait` only observes for 0–45 seconds (default 1s).
+  `timeout_s` sets a separate cooperative cell deadline after start. Provisioning,
+  locking and transport overhead are outside the observation window. Client and
+  ingress timeouts are separate; use short waits and poll `js_wait` if a client
+  cuts off a long observation. Check the ledger after losing a response before
+  retrying a submission. The two-second queued indicator
   is a start-ack threshold. The worker emits a heartbeat when its event loop
   can run. Deadlines and cancel requests signal the cell cooperatively.
   `cancelling` and `abandoned` are nonterminal; a cell that later settles reports
@@ -211,7 +218,20 @@ without changing the host CLI environment.
   files are outside ledger retention, within the runner's existing soft disk
   limit. A container reset/replacement affects every conversation and ordinary
   shell execution there and can discard the writable layer. A supervisor
-  restart fences its old container on first use. Reset and loss report epochs
-  and the last-known binding manifest (bounded to 32 entries), not a heap snapshot.
+  restart fences its old container on first use. `supervisor_restarted` records
+  this fence by a new supervisor; it does not identify a redeploy, crash, or
+  other restart cause. A previously fenced epoch with no admitted cell has no
+  new interpreter loss to report. Reset's `affected` lists newly closed epochs;
+  its top-level `loss` can still describe the requested session's earlier loss.
+  A loss reports the ended epoch and any recorded
+  bindings (up to 32). An absent binding list in the compact notice or an empty
+  list in diagnostics means no checkpointed bindings were recorded;
+  it does not prove the heap was empty or that no work ran.
+  After receiving a notice, echo `loss.marker` as `seen_loss` in subsequent
+  `js_run` or `js_wait` calls for that session to hide that specific notice.
+  The marker only affects the response to that request. Omitting it, passing an
+  older marker, or asking for `js_wait({diagnostics:true})` shows the latest
+  loss again, including when inspecting an older cell. Losing a response or
+  acknowledging the notice in one client cannot hide it from another client.
   Conversations have separate processes, but share the same user's OS and
   filesystem authority. This is not a security boundary between conversations.

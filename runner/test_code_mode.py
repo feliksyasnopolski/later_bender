@@ -278,7 +278,11 @@ class CodeModeAcceptance(unittest.TestCase):
         help_cell = self.submit(workspace, 'await lb.help("sh")', wait_seconds=3)
         latest = wait()
         self.assertEqual(help_cell["id"], latest["id"])
-        self.assertEqual(odd["id"], latest["prev"])
+        self.assertNotIn("prev", latest)
+        self.assertNotIn("status", latest["outcome"])
+        history = self.action(workspace, "observe", projection=True, diagnostics=True)
+        self.assertEqual(odd["id"], history["prev"])
+        self.assertEqual("ok", history["outcome"]["status"])
         self.assertEqual("value (help)", latest["sections"][0]["kind"])
         self.assertIn("\ndeclare namespace lb {\n", latest["sections"][0]["text"])
         self.assertIn("capture: true", self.value(help_cell)["types"])
@@ -294,6 +298,77 @@ class CodeModeAcceptance(unittest.TestCase):
         self.assertNotIn("loss", reset["affected"][0])
         self.assertIn("sh1", [entry["name"] for entry in reset["loss"]["last_known_bindings"]])
         self.assertEqual(latest["sections"], wait(help_cell["id"])["sections"])
+
+    def test_loss_marker_is_scoped_to_observer_session_and_epoch(self):
+        workspace = self.provision()
+        first = self.submit(workspace, "1", wait_seconds=3)
+        second = self.submit(workspace, "2", wait_seconds=3)
+        self.submit(workspace, "3", session="other", wait_seconds=3)
+        self.stop_runner()
+        self.start_runner()
+
+        def wait(**options):
+            return self.action(workspace, "observe", projection=True, wait_seconds=0, **options)
+
+        dropped = wait()  # Simulate a response that was never received by the observer.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            repeated = list(pool.map(lambda _: wait(), range(2)))
+        self.assertTrue(all(result == dropped for result in repeated))
+        self.assertEqual(second["id"], dropped["id"])
+        self.assertNotIn("prev", dropped)
+        self.assertEqual({"reason", "epoch", "marker"}, dropped["loss"].keys())
+        notice = repeated[0]["loss"]
+        self.assertEqual("supervisor_restarted", notice["reason"])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            acknowledged = pool.submit(wait, seen_loss=notice["marker"])
+            independent = pool.submit(wait)
+            self.assertNotIn("loss", acknowledged.result())
+            self.assertEqual(notice, independent.result()["loss"])
+        other = self.action(workspace, "observe", session="other", projection=True, seen_loss=notice["marker"])
+        self.assertNotEqual(notice["marker"], other["loss"]["marker"])
+
+        history = wait(diagnostics=True, seen_loss=notice["marker"])
+        self.assertEqual(first["id"], history["prev"])
+        historical_cell = wait(id=history["prev"], diagnostics=True, seen_loss=notice["marker"])
+        self.assertEqual(first["id"], historical_cell["id"])
+        self.assertEqual(notice["marker"], historical_cell["loss"]["marker"])
+        self.assertEqual([], history["loss"]["last_known_bindings"])
+        self.assertIn("restart cause is unknown", history["loss"]["detail"])
+        self.assertIn("No checkpointed bindings were recorded", history["loss"]["checkpoint_detail"])
+
+        self.stop_runner()
+        self.start_runner()
+        # There has been no cell/worker in the current epoch to lose again.
+        self.assertEqual(dropped["current_epoch"], wait()["current_epoch"])
+        self.assertEqual(notice, wait()["loss"])
+        idle_reset = self.action(workspace, "reset-interpreter", projection=True)
+        self.assertEqual([], idle_reset["affected"])
+        self.assertEqual(notice, idle_reset["loss"])
+        self.assertEqual(notice, wait()["loss"])
+
+        fresh = self.submit(workspace, "const fresh = 4", wait_seconds=3)
+        reset = self.action(workspace, "reset-interpreter", projection=True)
+        latest = wait(id=first["id"], seen_loss=notice["marker"])
+        self.assertEqual(reset["loss"], latest["loss"])
+        self.assertEqual(fresh["epoch"], latest["loss"]["epoch"])
+        self.assertEqual("fresh", latest["loss"]["last_known_bindings"][0]["name"])
+
+    def test_observation_waits_over_five_seconds_without_cancelling_cell(self):
+        workspace = self.provision()
+        cell = self.submit(workspace, "await new Promise(r => setTimeout(r, 7000)); 42")
+        self.until(lambda: self.observe(workspace, cell), lambda result: result["status"] == "running")
+        started = time.monotonic()
+        observed = self.action(workspace, "observe", projection=True, id=cell["id"], wait_seconds=6)
+        self.assertGreaterEqual(time.monotonic() - started, 5.9)
+        self.assertEqual("running", observed["status"])
+        self.assertNotIn("deadline_exceeded", observed)
+        self.assertEqual(42, self.value(self.observe(workspace, cell, wait=45)))
+        for action in ("submit", "observe"):
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.action(workspace, action, id=cell["id"], wait_seconds=45.01)
+            self.assertEqual(422, error.exception.code)
+            with error.exception as response:
+                self.assertEqual("invalid_wait", json.load(response)["error"]["code"])
 
     def test_synchronous_completion_after_deadline_retains_actual_outcome(self):
         workspace = self.provision()

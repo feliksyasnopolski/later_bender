@@ -406,6 +406,13 @@ class CodeMode:
         with closing(self.connect()) as db, db:
             sessions = db.execute(f"SELECT * FROM code_sessions WHERE {scope} ORDER BY session", args).fetchall()
             for row in sessions:
+                # The latest cell is retained, and admission commits a cell
+                # before creating a worker. No cell in this epoch means there
+                # was no new interpreter after the previous fence.
+                if not db.execute("""
+                    SELECT 1 FROM code_cells WHERE workspace=? AND session=? AND epoch=? LIMIT 1
+                """, (workspace, row["session"], row["epoch"])).fetchone():
+                    continue
                 manifest = json.loads(row["manifest"])
                 if isinstance(manifest, list):  # Pre-existing Stage 1 ledger.
                     manifest = {"bindings": manifest[:32], "truncated": len(manifest) > 32}
@@ -613,7 +620,27 @@ class CodeMode:
         if value_section is not None:
             yield value_section
 
-    def project(self, db, workspace, cell, since, budget, *, diagnostics=False, submitted=False):
+    def loss_notice(self, workspace, session, loss, *, diagnostics=False, seen_loss=None):
+        if loss is None:
+            return None
+        # Derived from the durable event, including for pre-existing ledgers.
+        # Acknowledgement is per request and never changes the ledger.
+        marker = hashlib.sha256(json.dumps([workspace, session, loss["epoch"]]).encode()).hexdigest()
+        if not diagnostics and marker == seen_loss:
+            return None
+        notice = {"reason": loss["reason"], "epoch": loss["epoch"], "marker": marker}
+        if diagnostics or loss["last_known_bindings"]:
+            notice["last_known_bindings"] = loss["last_known_bindings"]
+        if diagnostics or loss["bindings_truncated"]:
+            notice["bindings_truncated"] = loss["bindings_truncated"]
+        if diagnostics:
+            if loss["reason"] == "supervisor_restarted":
+                notice["detail"] = "A new runner supervisor fenced the previous runtime. The restart cause is unknown."
+            if not loss["last_known_bindings"]:
+                notice["checkpoint_detail"] = "No checkpointed bindings were recorded. This does not establish that the heap was empty or that no work ran."
+        return notice
+
+    def project(self, db, workspace, cell, since, budget, *, diagnostics=False, submitted=False, seen_loss=None):
         row = db.execute("SELECT * FROM code_cells WHERE id=? AND workspace=?", (cell["id"], workspace)).fetchone()
         outcome = cell["outcome"] or {}
         value = outcome.get("value", {})
@@ -644,11 +671,14 @@ class CodeMode:
             value.pop("presentation", None)
             if section[0] != "value (JSON)":
                 value["presentation"] = "text" if section[0] == "value (text)" else "help"
+        if not diagnostics and outcome.get("status") == cell["status"]:
+            outcome.pop("status")
         pending = db.execute("SELECT COUNT(*) FROM code_sdk_calls WHERE cell=? AND state IN ('intent','unresolved')", (cell["id"],)).fetchone()[0]
         header = {"id": cell["id"], "session": cell["session"], "epoch": cell["epoch"], "status": cell["status"],
                   "next_since": next_since, "more": next_since < offset, "sections": sections}
         optional = {"current_epoch": cell["current_epoch"] if cell["current_epoch"] != cell["epoch"] else None,
-                    "loss": cell["loss"], "prev": cell["previous"], "label": cell["label"], "ms": cell["elapsed_ms"],
+                    "loss": self.loss_notice(workspace, cell["session"], cell["loss"], diagnostics=diagnostics, seen_loss=seen_loss),
+                    "prev": cell["previous"] if diagnostics or submitted else None, "label": cell["label"], "ms": cell["elapsed_ms"],
                     "first_cell": True if submitted and not cell["previous"] else None, "behind": cell["behind"],
                     "start_ack_overdue": cell["start_ack_overdue"] or None, "progress": progress,
                     "cancel_reason": cell["cancel_reason"], "deadline_exceeded": cell["deadline_exceeded"] or None,
@@ -673,8 +703,11 @@ class CodeMode:
         if id is not None and (not isinstance(id, str) or not re.fullmatch(r"CELL-[0-9a-f]{24}", id)):
             raise ValueError("invalid_cell_id")
         wait = payload.get("wait_seconds", 1 if projection else 0)
-        if type(wait) not in (int, float) or not 0 <= wait <= 5:
+        if type(wait) not in (int, float) or not 0 <= wait <= 45:
             raise ValueError("invalid_wait")
+        seen_loss = payload.get("seen_loss")
+        if "seen_loss" in payload and (not isinstance(seen_loss, str) or not re.fullmatch(r"[a-f0-9]{64}", seen_loss)):
+            raise ValueError("invalid_loss_marker")
         since, budget = payload.get("since", 0), payload.get("max_chars", 4000)
         if projection and (type(since) is not int or not 0 <= since <= 4 * MAX_LOG or type(budget) is not int or not 1 <= budget <= CHUNK_SIZE):
             raise ValueError("invalid_projection")
@@ -710,14 +743,14 @@ class CodeMode:
                         raise
                     status = "container_unavailable"
                 if projection:
-                    return {**self.reset_projection(session, affected, status), "shell_lost": shell_lost}
+                    return {**self.reset_projection(db, workspace, session, affected, status), "shell_lost": shell_lost}
                 return {"affected": affected}
             if action == "reset-interpreter":
                 worker = self.workers.get((workspace, session))
                 if worker:
                     self.stop_worker(workspace, worker)
                 affected = self.lose(workspace, "interpreter_reset", session)
-                return self.reset_projection(session, affected, "reset") if projection else {"affected": affected}
+                return self.reset_projection(db, workspace, session, affected, "reset") if projection else {"affected": affected}
             if action == "submit":
                 id = self.submit(db, workspace, session, payload)
             cell = self.observe(db, workspace, session, id)
@@ -754,13 +787,20 @@ class CodeMode:
                 if runtime_unverified:
                     cell["runtime_unverified"] = True
                 return self.project(db, workspace, cell, since, budget, diagnostics=payload.get("diagnostics") is True,
-                                    submitted=action == "submit")
+                                    submitted=action == "submit", seen_loss=seen_loss)
         return cell
 
-    def reset_projection(self, session, affected, status):
-        current = next(item for item in affected if item["session"] == session)
-        summaries = [{key: value for key, value in item.items() if key != "loss" or item is not current} for item in affected]
-        return {"status": status, "session": session, "epoch": current["epoch"], "loss": current["loss"], "affected": summaries}
+    def reset_projection(self, db, workspace, session, affected, status):
+        state = db.execute("SELECT epoch, loss FROM code_sessions WHERE workspace=? AND session=?", (workspace, session)).fetchone()
+        result = {"status": status, "session": session, "epoch": state["epoch"], "affected": []}
+        if state["loss"]:
+            result["loss"] = self.loss_notice(workspace, session, json.loads(state["loss"]))
+        for item in affected:
+            summary = {key: value for key, value in item.items() if key != "loss"}
+            if item["session"] != session:
+                summary["loss"] = self.loss_notice(workspace, item["session"], item["loss"])
+            result["affected"].append(summary)
+        return result
 
     def destroy(self, workspace):
         for worker in self.workspace_workers(workspace):

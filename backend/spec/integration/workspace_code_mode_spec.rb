@@ -56,5 +56,15 @@ RSpec.describe "Managed Code Mode Workspace", type: :request do
     post path, params: body, headers: json_headers(owner_token).merge("X-Code-Mode-Key" => key)
     expect(response).to have_http_status(:not_found)
     expect(json_body.dig("error", "code")).to eq("not_found")
+
+    marker = "a" * 64
+    loss = { "reason" => "supervisor_restarted", "epoch" => 1, "marker" => marker }
+    body = { code_mode_payload: { action: "observe", session: session, wait_seconds: 45, seen_loss: marker, diagnostics: true } }.to_json
+    expect(runner).to receive(:request).with(:post, "/workspaces/WSR-managed/code-mode/observe", {
+      "session" => session, "wait_seconds" => 45, "seen_loss" => marker, "diagnostics" => true, "projection" => true
+    }).and_return("status" => "ok", "loss" => loss)
+    post path, params: body, headers: json_headers(owner_token).merge("X-Code-Mode-Key" => key)
+    expect(response).to have_http_status(:ok)
+    expect(json_body["loss"]).to eq(loss)
   end
 end
