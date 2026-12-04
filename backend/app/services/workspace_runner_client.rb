@@ -35,7 +35,7 @@ class WorkspaceRunnerClient
       raise Unavailable.new(error["message"] || "Workspace runner request failed", code: error["code"])
     end
     body
-  rescue SocketError, SystemCallError, Timeout::Error => e
+  rescue SocketError, SystemCallError, Timeout::Error, EOFError, JSON::ParserError => e
     raise Unavailable.new(e.message)
   end
 end

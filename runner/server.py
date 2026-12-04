@@ -17,14 +17,16 @@ import shlex
 import signal
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from code_mode_runtime import CodeMode
+from workspace_host_files import regular_file, workspace_parts
 
 ROOT = Path(os.environ.get("WORKSPACE_STORAGE", "/var/lib/later-bender/workspaces"))
 DB = ROOT / "runner.sqlite3"
@@ -55,13 +57,33 @@ def expiry(payload):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + requested))
 
 
-def docker(*args, check=True, env_values=None, stdin=None, timeout=None):
-    child_env = os.environ.copy()
-    child_env.update(env_values or {})
+def docker(*args, check=True, stdin=None, timeout=None, pass_fds=()):
     try:
-        return subprocess.run(["docker", *args], check=check, text=stdin is None, input=stdin, capture_output=True, env=child_env, timeout=timeout)
+        return subprocess.run(["docker", *args], check=check, text=stdin is None, input=stdin, capture_output=True, timeout=timeout, pass_fds=pass_fds)
     except subprocess.CalledProcessError as error:
         raise RuntimeError("Docker operation failed") from None
+
+
+@contextmanager
+def docker_environment(public, secret):
+    # Never overlay user-supplied variables on a privileged host Docker CLI.
+    # Public values are already in the execution projection; secrets travel in
+    # a private file, and never in the Docker command line.
+    if any(not isinstance(key, str) or not key or any(c in key for c in "=\x00\r\n")
+           for key in (*public, *secret)) or any("\x00" in str(value) for value in public.values()):
+        raise ValueError("invalid_invocation")
+    args = [item for key, value in public.items() if key not in secret for item in ("--env", f"{key}={value}")]
+    if not secret:
+        yield args, ()
+        return
+    if any(any(c in str(value) for c in "\x00\r\n") for value in secret.values()):
+        raise ValueError("credential_injection_failed")
+    with tempfile.TemporaryFile(mode="w", encoding="utf-8", dir=ROOT) as env_file:
+        for key, value in secret.items():
+            env_file.write(f"{key}={value}\n")
+        env_file.flush()
+        fd = env_file.fileno()
+        yield [*args, "--env-file", f"/proc/self/fd/{fd}"], (fd,)
 
 
 def db():
@@ -174,27 +196,30 @@ def workspace_json(row):
 
 
 def execution_state(row):
-    marker = Path(row["output_dir"]) / "exit.json"
-    if row["state"] == "running" and marker.exists():
+    if row["state"] == "running":
         try:
-            result = json.loads(marker.read_text())
+            with regular_file(row["output_dir"], ("exit.json",)) as marker:
+                result = json.loads(marker.read(4096))
+            if not isinstance(result, dict) or result.get("state", "exited") not in ("exited", "timed_out"):
+                return row
             with db() as connection:
-                connection.execute("UPDATE executions SET state=?, finished_at=?, exit_code=?, terminating_signal=? WHERE handle=?",
+                connection.execute("UPDATE executions SET state=?, finished_at=?, exit_code=?, terminating_signal=? WHERE handle=? AND state='running'",
                                   (result.get("state", "exited"), now(), result.get("exit_code"), result.get("signal"), row["handle"]))
             row = db().execute("SELECT * FROM executions WHERE handle=?", (row["handle"],)).fetchone()
-        except (OSError, ValueError, json.JSONDecodeError):
+        except (OSError, ValueError, sqlite3.Error):
             pass
     return row
 
 
 def stream(row, name, cursor, format_name, wait_seconds=0):
-    path = Path(row["output_dir"]) / name
-    offset = int(cursor or 0)
+    if name not in ("stdout", "stderr"):
+        raise ValueError("invalid_range")
     try:
+        offset = int(cursor or 0)
         wait_seconds = float(wait_seconds or 0)
     except (TypeError, ValueError):
         raise ValueError("invalid_range") from None
-    if not 0 <= wait_seconds <= 5:
+    if offset < 0 or not 0 <= wait_seconds <= 5:
         raise ValueError("invalid_range")
     if wait_seconds:
         deadline = time.monotonic() + wait_seconds
@@ -202,7 +227,7 @@ def stream(row, name, cursor, format_name, wait_seconds=0):
         last_change = time.monotonic()
         while True:
             row = execution_state(row)
-            size = path.stat().st_size if path.exists() else 0
+            size = output_size(row, name)
             current = time.monotonic()
             if size != last_size:
                 last_size = size
@@ -212,11 +237,16 @@ def stream(row, name, cursor, format_name, wait_seconds=0):
             if row["state"] != "running" or current >= deadline:
                 break
             time.sleep(0.05)
-    data = path.read_bytes() if path.exists() else b""
-    chunk = data[offset:offset + MAX_CHUNK]
+    try:
+        with regular_file(row["output_dir"], (name,)) as handle:
+            size = os.fstat(handle.fileno()).st_size
+            handle.seek(min(size, offset))
+            chunk = handle.read(MAX_CHUNK)
+    except OSError:
+        size, chunk = 0, b""
     next_offset = offset + len(chunk)
     terminal = execution_state(row)["state"] != "running"
-    complete = terminal and next_offset >= len(data)
+    complete = terminal and next_offset >= size
     output_format = "text" if format_name == "text" else "base64"
     if format_name in (None, "auto"):
         try:
@@ -228,7 +258,7 @@ def stream(row, name, cursor, format_name, wait_seconds=0):
             output_format = "base64"
     encoded = chunk.decode("utf-8") if output_format == "text" else base64.b64encode(chunk).decode("ascii")
     return {"execution": row["handle"], "stream": name, "format": output_format, "data": encoded,
-            "chunk_byte_size": len(chunk), "total_byte_size": len(data), "next_cursor": None if complete else str(next_offset),
+            "chunk_byte_size": len(chunk), "total_byte_size": size, "next_cursor": None if complete else str(next_offset),
             "stream_complete": complete, "state": execution_state(row)["state"]}
 
 
@@ -257,9 +287,11 @@ def start_workspace_container(row, image, baseline_env, managed=False):
             "--cpus", str(resource_limits["cpus"])]
     if managed:
         args += ["--init"]
-    args += [item for key in baseline_env for item in ("--env", key)]
-    args += ["-v", f"{workspace}:/workspace", "-v", f"{output}:/runner-output", image, "sleep", "infinity"]
-    docker(*args, env_values=baseline_env, timeout=30 if managed else None)
+    if workspace.is_symlink() or output.is_symlink():
+        raise ValueError("path_invalid")
+    with docker_environment({}, baseline_env) as (env_args, pass_fds):
+        args += [*env_args, "-v", f"{workspace}:/workspace", "-v", f"{output}:/runner-output", image, "sleep", "infinity"]
+        docker(*args, timeout=30 if managed else None, pass_fds=pass_fds)
 
 
 def container_state(handle):
@@ -274,18 +306,21 @@ def container_state(handle):
 def mark_managed_executions_lost(handle):
     with closing(db()) as connection, connection:
         active = connection.execute("SELECT * FROM executions WHERE workspace_handle=? AND state='running'", (handle,)).fetchall()
+    lost = []
     for row in active:
         # A recorded exit survives a restart and wins over inferred loss.
         execution_state(row)
         with closing(db()) as connection, connection:
-            connection.execute("UPDATE executions SET state='lost', finished_at=? WHERE handle=? AND state='running'",
-                               (now(), row["handle"]))
+            if connection.execute("UPDATE executions SET state='lost', finished_at=? WHERE handle=? AND state='running'",
+                                  (now(), row["handle"])).rowcount:
+                lost.append(row["handle"])
+    return {"count": len(lost), "refs": lost[:32]}
 
 
 def fence_code_mode_container(handle):
     if container_state(handle) is not None:
         docker("rm", "-f", handle, timeout=10)
-    mark_managed_executions_lost(handle)
+    return mark_managed_executions_lost(handle)
 
 
 def code_mode_container(handle, start):
@@ -356,14 +391,18 @@ def ensure_managed_workspace(owner):
         return workspace_json(workspace_row(handle))
 
 
-def safe_workspace_path(row, relative):
-    root = (Path(row["workspace_dir"]) / "workspace").resolve()
-    candidate = (root / str(relative).lstrip("/")).resolve()
+@contextmanager
+def workspace_file(row, relative, flags=os.O_RDONLY, create_parents=False):
+    parts = workspace_parts(relative)
     try:
-        candidate.relative_to(root)
-    except ValueError:
-        raise ValueError("path_invalid")
-    return candidate
+        with regular_file(Path(row["workspace_dir"]) / "workspace", parts, flags, create_parents) as handle:
+            yield handle, "/".join(parts)
+    except FileNotFoundError:
+        raise ValueError("path_not_found") from None
+    except FileExistsError:
+        raise ValueError("path_exists") from None
+    except OSError:
+        raise ValueError("path_not_file") from None
 
 
 def validate_credential_path(value):
@@ -394,12 +433,19 @@ def media_type_for(filename, data):
         return guessed if guessed and not guessed.startswith("text/") else "application/octet-stream"
 
 
+def output_size(row, name):
+    try:
+        with regular_file(row["output_dir"], (name,)) as handle:
+            return os.fstat(handle.fileno()).st_size
+    except OSError:
+        return 0
+
+
 def execution_json(row):
     row = execution_state(row)
     output = {"format": "base64", "data": "", "total_byte_size": 0, "inline_complete": False}
     for name in ("stdout", "stderr"):
-        path = Path(row["output_dir"]) / name
-        output["total_byte_size"] = path.stat().st_size if path.exists() else 0
+        output["total_byte_size"] = output_size(row, name)
         output["inline_complete"] = row["state"] != "running"
         yield_name = name
         if name == "stdout": stdout = dict(output)
@@ -417,26 +463,22 @@ def start_execution(row, payload, container):
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     command = payload.get("command")
     invocation = ["/bin/bash", "-lc", command] if command is not None else payload.get("argv")
-    env = dict(payload.get("env") or {})
-    env.update(payload.get("secret_env") or {})
-    env_args = [item for key in env for item in ("--env", key)]
     stdin = payload.get("stdin")
     if stdin is not None:
-        (out / "stdin").write_bytes(str(stdin).encode())
+        with regular_file(out, ("stdin",), os.O_WRONLY | os.O_CREAT | os.O_EXCL) as handle:
+            handle.write(str(stdin).encode())
+    with docker_environment(payload.get("env") or {}, payload.get("secret_env") or {}) as (env_args, pass_fds):
+        launch_execution(row, payload, container, out, invocation, stdin, env_args, pass_fds)
+
+
+def launch_execution(row, payload, container, out, invocation, stdin, env_args, pass_fds):
     if payload.get("pty") or payload.get("interactive"):
         if payload.get("timeout_seconds"):
             invocation = ["/usr/bin/timeout", "--foreground", "--signal=TERM", "--kill-after=2s", str(payload["timeout_seconds"]), *invocation]
         args = ["docker", "exec", "-i", *( ["-t"] if payload.get("pty") else [] ), *env_args, "-w", payload.get("cwd", "/workspace"), container, *invocation]
-        child_env = os.environ.copy()
-        child_env.update(env)
-        stdout = open(out / "stdout", "wb")
-        stderr = open(out / "stderr", "wb")
-        try:
-            process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, env=child_env)
-        except Exception:
-            stdout.close(); stderr.close()
-            raise RuntimeError("Interactive execution failed to start") from None
-        stdout.close(); stderr.close()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        with regular_file(out, ("stdout",), flags) as stdout, regular_file(out, ("stderr",), flags) as stderr:
+            process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, pass_fds=pass_fds)
         with lock:
             INTERACTIVE_PROCESSES[row["handle"]] = process
         if stdin is not None and process.stdin:
@@ -445,8 +487,12 @@ def start_execution(row, payload, container):
             try:
                 code = process.wait()
                 state = "timed_out" if code == 124 else "exited"
-                marker = out / "exit.json"
-                marker.write_text(json.dumps({"state": state, "exit_code": code}))
+                with regular_file(out, ("exit.json",), flags) as marker:
+                    marker.write(json.dumps({"state": state, "exit_code": code}).encode())
+            except OSError:
+                with closing(db()) as connection, connection:
+                    connection.execute("UPDATE executions SET state='lost', finished_at=? WHERE handle=? AND state='running'",
+                                       (now(), row["handle"]))
             finally:
                 with lock:
                     INTERACTIVE_PROCESSES.pop(row["handle"], None)
@@ -458,15 +504,17 @@ def start_execution(row, payload, container):
     input_redirect = f" < /runner-output/{row['handle']}/stdin" if stdin is not None else ""
     wrapper = f"( {quoted}{input_redirect} > /runner-output/{row['handle']}/stdout 2> /runner-output/{row['handle']}/stderr; code=$?; state=exited; if [ $code -eq 124 ]; then state=timed_out; fi; printf '{{\"state\":\"%s\",\"exit_code\":%s}}' $state $code > /runner-output/{row['handle']}/exit.json )"
     args = ["exec", "-d", *env_args, "-w", payload.get("cwd", "/workspace"), container, "/bin/bash", "-lc", wrapper]
-    docker(*args, env_values=env)
+    docker(*args, pass_fds=pass_fds)
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         return
 
-    def body(self):
+    def body(self, maximum=None):
         length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or maximum is not None and length > maximum:
+            raise ValueError("request_too_large")
         return json.loads(self.rfile.read(length) or b"{}")
 
     def send_json(self, status, value):
@@ -507,7 +555,12 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized(): return
         path = [unquote(part) for part in urlparse(self.path).path.split("/") if part]
         try:
-            payload = self.body()
+            code_mode = "code-mode" in path
+            if code_mode:
+                self.connection.settimeout(10)
+            payload = self.body(512 * 1024 if code_mode else None)
+            if not isinstance(payload, dict):
+                raise ValueError("invalid_request")
             if path == ["workspaces"]:
                 self.create_workspace(payload)
             elif path == ["code-mode", "workspaces"]:
@@ -526,6 +579,8 @@ class Handler(BaseHTTPRequestHandler):
             elif len(path) == 3 and path[0] == "workspaces" and path[2] == "transcript-promote": raise ValueError("workspace_unavailable")
             elif len(path) == 3 and path[0] == "executions" and path[2] in ("output", "cancel", "input"): self.execution_action(path[1], path[2], payload)
             else: self.send_json(404, {"error": {"code": "not_found", "message": "Not found"}})
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The response was lost; never replay the accepted operation.
         except ValueError as error:
             self.send_json(422, {"error": {"code": str(error), "message": str(error)}})
         except Exception as error:
@@ -616,26 +671,21 @@ class Handler(BaseHTTPRequestHandler):
     def put_file(self, workspace, payload):
         row = workspace_row(workspace)
         if not row: raise ValueError("workspace_not_found")
-        target = safe_workspace_path(row, payload.get("path") or payload.get("filename") or "input")
-        if target.exists() and not payload.get("overwrite", False): raise ValueError("path_exists")
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        relative = payload.get("path") or payload.get("filename") or "input"
         data = base64.b64decode(payload.get("bytes_base64", ""), validate=True)
-        if target.exists() and not payload.get("overwrite", False):
-            existing = target.read_bytes()
-            if existing == data:
-                self.send_json(200, {"workspace": workspace, "path": str(target.relative_to(Path(row["workspace_dir"]) / "workspace")), "byte_size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-                return
-            raise ValueError("path_exists")
-        target.write_bytes(data)
-        self.send_json(200, {"workspace": workspace, "path": str(target.relative_to(Path(row["workspace_dir"]) / "workspace")), "byte_size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+        flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if payload.get("overwrite") else os.O_EXCL)
+        with workspace_file(row, relative, flags, create_parents=True) as (handle, path):
+            handle.write(data)
+        self.send_json(200, {"workspace": workspace, "path": path, "byte_size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
 
     def read_file(self, workspace, payload):
         row = workspace_row(workspace)
         if not row: raise ValueError("workspace_not_found")
-        path = safe_workspace_path(row, payload.get("path", ""))
-        if not path.exists(): raise ValueError("path_not_found")
-        if not path.is_file(): raise ValueError("path_not_file")
-        size = path.stat().st_size
+        with workspace_file(row, payload.get("path", "")) as (handle, path):
+            self.read_workspace_file(workspace, path, handle, payload)
+
+    def read_workspace_file(self, workspace, path, handle, payload):
+        size = os.fstat(handle.fileno()).st_size
         requested_format = payload.get("format", "auto")
         if requested_format not in ("auto", "text", "base64"):
             raise ValueError("invalid_format")
@@ -647,26 +697,26 @@ class Handler(BaseHTTPRequestHandler):
             if start < 0 or end < start + 1: raise ValueError("invalid_range")
             selected = bytearray()
             line_number = 0
-            with path.open("rb") as handle:
-                for raw in handle:
-                    if b"\x00" in raw:
-                        raise ValueError("not_text")
-                    try: raw.decode("utf-8")
-                    except UnicodeDecodeError as error: raise ValueError("not_text") from error
-                    if start <= line_number < end:
-                        selected.extend(raw)
-                        if len(selected) > MAX_CHUNK: raise ValueError("file_too_large")
-                    line_number += 1
+            while line_number < end and (raw := handle.readline(MAX_CHUNK + 1)):
+                if len(raw) > MAX_CHUNK:
+                    raise ValueError("file_too_large")
+                if b"\x00" in raw:
+                    raise ValueError("not_text")
+                try: raw.decode("utf-8")
+                except UnicodeDecodeError as error: raise ValueError("not_text") from error
+                if start <= line_number:
+                    selected.extend(raw)
+                    if len(selected) > MAX_CHUNK: raise ValueError("file_too_large")
+                line_number += 1
             if start >= line_number or end > line_number: raise ValueError("invalid_range")
             content = bytes(selected).decode("utf-8")
-            self.send_json(200, {"workspace": workspace, "path": str(path.relative_to(Path(row["workspace_dir"]) / "workspace")), "format": "text", "data": content, "content": content, "media_type": "text/plain", "chunk_byte_size": len(content.encode()), "total_byte_size": size, "stream_complete": True, "next_cursor": None, "range": {"kind": "lines", "start": start + 1, "end": end, "complete": True}})
+            self.send_json(200, {"workspace": workspace, "path": path, "format": "text", "data": content, "content": content, "media_type": "text/plain", "chunk_byte_size": len(content.encode()), "total_byte_size": size, "stream_complete": True, "next_cursor": None, "range": {"kind": "lines", "start": start + 1, "end": end, "complete": True}})
             return
         try: offset = int(payload.get("cursor", "0") or 0)
         except (TypeError, ValueError): raise ValueError("invalid_cursor")
         if offset < 0 or offset > size: raise ValueError("invalid_cursor")
-        with path.open("rb") as handle:
-            handle.seek(offset)
-            chunk = handle.read(MAX_CHUNK)
+        handle.seek(offset)
+        chunk = handle.read(MAX_CHUNK)
         is_text = b"\x00" not in chunk
         try: chunk.decode("utf-8")
         except UnicodeDecodeError: is_text = False
@@ -674,15 +724,17 @@ class Handler(BaseHTTPRequestHandler):
         output_format = "text" if requested_format == "text" or (requested_format == "auto" and is_text) else "base64"
         data = chunk.decode("utf-8") if output_format == "text" else base64.b64encode(chunk).decode("ascii")
         next_cursor = str(offset + len(chunk)) if offset + len(chunk) < size else None
-        self.send_json(200, {"workspace": workspace, "path": str(path.relative_to(Path(row["workspace_dir"]) / "workspace")), "format": output_format, "data": data, "media_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream", "chunk_byte_size": len(chunk), "total_byte_size": size, "stream_complete": next_cursor is None, "next_cursor": next_cursor})
+        self.send_json(200, {"workspace": workspace, "path": path, "format": output_format, "data": data, "media_type": mimetypes.guess_type(path)[0] or "application/octet-stream", "chunk_byte_size": len(chunk), "total_byte_size": size, "stream_complete": next_cursor is None, "next_cursor": next_cursor})
 
     def promote_file(self, workspace, payload):
         row = workspace_row(workspace)
         if not row: raise ValueError("workspace_not_found")
-        path = safe_workspace_path(row, payload.get("path", ""))
-        if not path.is_file(): raise ValueError("path_not_file")
-        data = path.read_bytes()
-        filename = payload.get("filename") or path.name
+        limit = int(os.environ.get("MAX_FILE_UPLOAD_BYTES", 100 * 1024 * 1024))
+        with workspace_file(row, payload.get("path", "")) as (handle, path):
+            data = handle.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("file_too_large")
+        filename = payload.get("filename") or Path(path).name
         self.send_json(200, {"filename": filename, "media_type": media_type_for(filename, data), "bytes_base64": base64.b64encode(data).decode(), "byte_size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
 
     def execution_action(self, handle, action, payload):

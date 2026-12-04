@@ -70,9 +70,14 @@ module Api
 
         return render json: { ref: @workspace.ref, destroyed: false, state: "stopping" }, status: :accepted
       end
-      runner.request(:delete, "/workspaces/#{@workspace.runner_handle}") if @workspace.runner_handle.present?
-      @workspace.update!(state: "stopping")
-      @workspace.destroy!
+      if @workspace.managed_code_mode?
+        current_user.with_lock do
+          @workspace.reload
+          destroy_hosted_workspace!
+        end
+      else
+        destroy_hosted_workspace!
+      end
       LiveEvents.publish(user: current_user, type: "workspace.updated", ref: @workspace.ref)
       render json: { ref: @workspace.ref, destroyed: true }
     rescue WorkspaceRunnerClient::Unavailable => e
@@ -368,6 +373,12 @@ module Api
     end
 
     def runner = (@runner ||= WorkspaceRunnerClient.new)
+
+    def destroy_hosted_workspace!
+      runner.request(:delete, "/workspaces/#{@workspace.runner_handle}") if @workspace.runner_handle.present?
+      @workspace.update!(state: "stopping")
+      @workspace.destroy!
+    end
 
     def remote_file_read_spec(payload)
       spec = payload.slice("path", "format", "cursor", "locator")

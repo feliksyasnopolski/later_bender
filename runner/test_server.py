@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import tempfile
 import unittest
 import threading
@@ -141,7 +142,8 @@ class RunnerUnitTest(unittest.TestCase):
             process.wait.return_value = 0
             process.poll.return_value = None
             row = {"handle": "WSE-pty-test", "output_dir": directory}
-            payload = {"command": "python3 -i", "pty": True, "cwd": "/workspace", "stdin": "print(2)\n"}
+            payload = {"command": "python3 -i", "pty": True, "cwd": "/workspace", "stdin": "print(2)\n",
+                       "env": {"PATH": "/container/bin", "DOCKER_HOST": "container-only"}}
             with patch.object(server.subprocess, "Popen", return_value=process) as spawn:
                 server.start_execution(row, payload, "WSR-test")
                 args, kwargs = spawn.call_args
@@ -149,9 +151,34 @@ class RunnerUnitTest(unittest.TestCase):
                 self.assertIn("-i", args[0])
                 self.assertIn("-t", args[0])
                 self.assertEqual("WSR-test", args[0][args[0].index("-w") + 2])
+                self.assertIn("PATH=/container/bin", args[0])
+                self.assertIn("DOCKER_HOST=container-only", args[0])
+                self.assertNotIn("env", kwargs)
                 self.assertIsNotNone(kwargs["stdin"])
                 process.stdin.write.assert_called_once_with(b"print(2)\n")
                 process.stdin.flush.assert_called_once()
+
+    def test_workspace_mount_io_refuses_links_in_parent_and_leaf(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "workspace"
+            root.mkdir()
+            outside = base / "private"
+            outside.mkdir()
+            private = outside / "output"
+            private.write_text("private")
+            (root / "parent").symlink_to(outside, target_is_directory=True)
+            (root / "leaf").symlink_to(private)
+            row = {"workspace_dir": directory}
+            for path in ("parent/output", "leaf"):
+                with self.assertRaisesRegex(ValueError, "path_not_file"):
+                    with server.workspace_file(row, path):
+                        self.fail("followed an unsafe path")
+                with self.assertRaisesRegex(ValueError, "path_not_file"):
+                    with server.workspace_file(row, path, os.O_WRONLY | os.O_TRUNC):
+                        self.fail("followed an unsafe path")
+            self.assertEqual(private.read_text(), "private")
+            self.assertEqual(0, server.output_size({"output_dir": root}, "leaf"))
 
 
 if __name__ == "__main__":
