@@ -49,7 +49,7 @@ module Api
       end
       workspace = nil
       current_user.workspaces.transaction do
-        workspace = current_user.workspaces.create!(workspace_attributes(offering, payload).merge(credential_bindings: bindings))
+        workspace = current_user.workspaces.create!(Workspace.hosted_attributes(result, payload).merge(credential_bindings: bindings))
         workspace.append_event!("workspace_created", {})
       end
       LiveEvents.publish(user: current_user, type: "workspace.updated", ref: workspace.ref)
@@ -515,11 +515,6 @@ module Api
 
     def workspace_relative_path(path)
       path.to_s.delete_prefix("/workspace/")
-    end
-
-    def workspace_attributes(result, payload)
-      result = result.fetch("workspace", result)
-      { label: payload["label"], state: result.fetch("state", "ready"), environment: result.fetch("environment", payload["environment"] || "linux"), architecture: result.fetch("architecture", payload["architecture"] || "arm64"), os_name: result.dig("os", "name") || "Linux", os_version: result.dig("os", "version") || "unknown", shell: result.fetch("shell", "/bin/bash"), workspace_root: result.fetch("workspace_root", "/workspace"), limits: result.fetch("limits", {}), capabilities: result.fetch("capabilities", {}), runner_handle: result["runner_handle"] || result["ref"], last_activity_at: Time.current, expires_at: result["expires_at"] }
     end
 
     def create_remote_workspace(payload)

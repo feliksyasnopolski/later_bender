@@ -6,6 +6,7 @@ Docker calls and all transient workspace/output storage; Rails only receives
 opaque handles and execution state through this HTTP API.
 """
 import base64
+import fcntl
 import hashlib
 import json
 import mimetypes
@@ -18,13 +19,17 @@ import sqlite3
 import subprocess
 import threading
 import time
+from contextlib import closing, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from code_mode_runtime import CodeMode
+
 ROOT = Path(os.environ.get("WORKSPACE_STORAGE", "/var/lib/later-bender/workspaces"))
 DB = ROOT / "runner.sqlite3"
 IMAGE = os.environ.get("WORKSPACE_IMAGE", "ubuntu:24.04")
+CODE_MODE_IMAGE = os.environ.get("WORKSPACE_CODE_MODE_IMAGE")
 TOKEN = os.environ.get("WORKSPACE_RUNNER_TOKEN", "")
 HOST = os.environ.get("WORKSPACE_RUNNER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("WORKSPACE_RUNNER_PORT", "8787"))
@@ -36,6 +41,7 @@ OUTPUT_QUIET_PERIOD_SECONDS = 0.15
 lock = threading.RLock()
 BASELINE_ENV_NAMES = {}
 INTERACTIVE_PROCESSES = {}
+CODE_MODE = None
 
 
 def now():
@@ -49,22 +55,24 @@ def expiry(payload):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + requested))
 
 
-def docker(*args, check=True, env_values=None, stdin=None):
+def docker(*args, check=True, env_values=None, stdin=None, timeout=None):
     child_env = os.environ.copy()
     child_env.update(env_values or {})
     try:
-        return subprocess.run(["docker", *args], check=check, text=stdin is None, input=stdin, capture_output=True, env=child_env)
+        return subprocess.run(["docker", *args], check=check, text=stdin is None, input=stdin, capture_output=True, env=child_env, timeout=timeout)
     except subprocess.CalledProcessError as error:
         raise RuntimeError("Docker operation failed") from None
 
 
 def db():
     connection = sqlite3.connect(DB)
+    connection.execute("PRAGMA synchronous=FULL")
     connection.row_factory = sqlite3.Row
     return connection
 
 
 def setup():
+    global CODE_MODE
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     with db() as connection:
         connection.executescript("""
@@ -82,12 +90,30 @@ def setup():
             started_at TEXT NOT NULL, finished_at TEXT, exit_code INTEGER,
             terminating_signal TEXT, timeout_seconds REAL, output_dir TEXT NOT NULL
           );
+          CREATE TABLE IF NOT EXISTS managed_code_workspaces (
+            owner INTEGER PRIMARY KEY, workspace TEXT NOT NULL UNIQUE
+          );
         """)
+    if CODE_MODE_IMAGE:
+        storage = ROOT / "code-mode-logs"
+        CODE_MODE = CodeMode(db, storage, code_mode_container, fence_code_mode_container, stop_code_mode_worker)
     reconcile_starting()
 
 
 def remove_workspace_runtime(row):
-    docker("rm", "-f", row["handle"], check=False)
+    if managed_workspace(row["handle"]):
+        if not CODE_MODE:
+            raise RuntimeError("Code Mode image must be configured to destroy a managed Workspace")
+        with CODE_MODE.mutex(row["handle"]):
+            fence_code_mode_container(row["handle"])
+            CODE_MODE.destroy(row["handle"])
+            remove_workspace_files_and_rows(row)
+    else:
+        docker("rm", "-f", row["handle"], check=False)
+        remove_workspace_files_and_rows(row)
+
+
+def remove_workspace_files_and_rows(row):
     try:
         import shutil
         shutil.rmtree(row["workspace_dir"], ignore_errors=False)
@@ -95,13 +121,16 @@ def remove_workspace_runtime(row):
         pass
     with db() as connection:
         connection.execute("DELETE FROM executions WHERE workspace_handle=?", (row["handle"],))
+        connection.execute("DELETE FROM managed_code_workspaces WHERE workspace=?", (row["handle"],))
         connection.execute("DELETE FROM workspaces WHERE handle=?", (row["handle"],))
     BASELINE_ENV_NAMES.pop(row["handle"], None)
 
 
 def reconcile_starting():
     with db() as connection:
-        rows = connection.execute("SELECT * FROM workspaces WHERE state='starting'").fetchall()
+        rows = connection.execute("""
+            SELECT * FROM workspaces WHERE state='starting' AND handle NOT IN (SELECT workspace FROM managed_code_workspaces)
+        """).fetchall()
     for row in rows:
         remove_workspace_runtime(row)
 
@@ -206,6 +235,125 @@ def stream(row, name, cursor, format_name, wait_seconds=0):
 def workspace_row(handle):
     with db() as connection:
         return connection.execute("SELECT * FROM workspaces WHERE handle=?", (handle,)).fetchone()
+
+
+def managed_workspace(handle):
+    with closing(db()) as connection:
+        return connection.execute("SELECT 1 FROM managed_code_workspaces WHERE workspace=?", (handle,)).fetchone() is not None
+
+
+def start_workspace_container(row, image, baseline_env, managed=False):
+    directory = Path(row["workspace_dir"])
+    workspace = directory / "workspace"
+    # A managed container is recreated with the same mounts. Do not mount
+    # their parent into it: code could rename a future bind-mount source.
+    output = directory / "outputs" if managed else directory
+    for path in (workspace, output):
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resource_limits = json.loads(row["limits_json"])
+    args = ["run", "-d", "--name", row["handle"], "--network", NETWORK,
+            "--sysctl", "net.ipv6.conf.all.disable_ipv6=1", "--sysctl", "net.ipv6.conf.default.disable_ipv6=1",
+            "--pids-limit", str(resource_limits["pids"]), "--memory", str(resource_limits["memory_bytes"]),
+            "--cpus", str(resource_limits["cpus"])]
+    if managed:
+        args += ["--init"]
+    args += [item for key in baseline_env for item in ("--env", key)]
+    args += ["-v", f"{workspace}:/workspace", "-v", f"{output}:/runner-output", image, "sleep", "infinity"]
+    docker(*args, env_values=baseline_env, timeout=30 if managed else None)
+
+
+def container_state(handle):
+    result = docker("container", "inspect", handle, "--format", "{{json .State}}", check=False, timeout=5)
+    if result.returncode:
+        if "No such container:" in result.stderr:
+            return None
+        raise RuntimeError("Managed Workspace container status unavailable")
+    return json.loads(result.stdout)
+
+
+def mark_managed_executions_lost(handle):
+    with closing(db()) as connection, connection:
+        active = connection.execute("SELECT * FROM executions WHERE workspace_handle=? AND state='running'", (handle,)).fetchall()
+    for row in active:
+        # A recorded exit survives a restart and wins over inferred loss.
+        execution_state(row)
+        with closing(db()) as connection, connection:
+            connection.execute("UPDATE executions SET state='lost', finished_at=? WHERE handle=? AND state='running'",
+                               (now(), row["handle"]))
+
+
+def fence_code_mode_container(handle):
+    if container_state(handle) is not None:
+        docker("rm", "-f", handle, timeout=10)
+    mark_managed_executions_lost(handle)
+
+
+def code_mode_container(handle, start):
+    row = workspace_row(handle)
+    if not row or not managed_workspace(handle):
+        raise ValueError("workspace_not_found")
+    state = container_state(handle)
+    if state and state["Status"] in ("running", "paused"):
+        return state["StartedAt"]
+    if not start:
+        return None
+    fence_code_mode_container(handle)
+    start_workspace_container(row, CODE_MODE_IMAGE, {}, managed=True)
+    state = container_state(handle)
+    if not state or state["Status"] != "running":
+        raise RuntimeError("Managed Workspace did not start")
+    return state["StartedAt"]
+
+
+def stop_code_mode_worker(handle, worker):
+    if worker.pid is None:
+        return
+    # setsid gives each interpreter an independent process group. Check both
+    # the worker and the group leader in case either died or was recycled.
+    script = '''set -eu
+      token=$3
+      same_launch() {
+        local path=/proc/$1/cmdline
+        [ -r "$path" ] && [ "$(tr '\\000' '\\n' < "$path" 2>/dev/null | tail -n 1)" = "$token" ]
+      }
+      if same_launch "$1" || same_launch "$2"; then
+        kill -KILL -- "-$2" || { ! same_launch "$1" && ! same_launch "$2"; }
+        for i in {1..100}; do
+          if ! same_launch "$1" && ! same_launch "$2"; then exit 0; fi
+          sleep 0.02
+        done
+        exit 1
+      fi'''
+    state = container_state(handle)
+    if state and state["Status"] in ("running", "paused"):
+        docker("exec", handle, "/bin/bash", "-c", script, "--", str(worker.pid), str(worker.group), worker.token, timeout=5)
+
+
+def ensure_managed_workspace(owner):
+    if not CODE_MODE:
+        raise ValueError("code_mode_unavailable")
+    if type(owner) is not int or not 1 <= owner <= 2**63 - 1:
+        raise ValueError("invalid_owner")
+    timestamp = now()
+    resource_limits = limits({})
+    for key, maximum in {"cpus": 1.5, "memory_bytes": 1024**3, "pids": 128}.items():
+        resource_limits[key] = min(resource_limits[key], maximum)
+    capabilities = {"internet": NETWORK != "none", "gpu": False, "nested_virtualization": False, "code_mode": True}
+    with closing(db()) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute("SELECT workspace FROM managed_code_workspaces WHERE owner=?", (owner,)).fetchone()
+        handle = existing["workspace"] if existing else "WSR-" + secrets.token_hex(12)
+        if not existing:
+            connection.execute("INSERT INTO workspaces VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
+                handle, "Code Mode", "starting", "linux", platform.machine(), timestamp, timestamp, None,
+                json.dumps(resource_limits), json.dumps(capabilities), str(ROOT / handle),
+            ))
+            connection.execute("INSERT INTO managed_code_workspaces (owner, workspace) VALUES (?,?)", (owner, handle))
+    with CODE_MODE.mutex(handle), closing(db()) as connection:
+        CODE_MODE.ensure(handle)
+        with connection:
+            connection.execute("UPDATE workspaces SET state='ready' WHERE handle=?", (handle,))
+        return workspace_json(workspace_row(handle))
 
 
 def safe_workspace_path(row, relative):
@@ -358,10 +506,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized(): return
         path = [unquote(part) for part in urlparse(self.path).path.split("/") if part]
-        payload = self.body()
         try:
+            payload = self.body()
             if path == ["workspaces"]:
                 self.create_workspace(payload)
+            elif path == ["code-mode", "workspaces"]:
+                self.send_json(200, ensure_managed_workspace(payload.get("owner")))
+            elif len(path) == 4 and path[0] == "workspaces" and path[2] == "code-mode":
+                action = path[3]
+                if action not in ("submit", "observe", "cancel", "log", "reset-interpreter", "reset-container"):
+                    raise ValueError("invalid_action")
+                if not CODE_MODE or not managed_workspace(path[1]):
+                    raise ValueError("workspace_not_found")
+                self.send_json(200, CODE_MODE.action(path[1], action, payload))
             elif len(path) == 3 and path[0] == "workspaces" and path[2] == "executions": self.create_execution(path[1], payload)
             elif len(path) == 3 and path[0] == "workspaces" and path[2] == "files": self.put_file(path[1], payload)
             elif len(path) == 3 and path[0] == "workspaces" and path[2] == "file-read": self.read_file(path[1], payload)
@@ -380,8 +537,11 @@ class Handler(BaseHTTPRequestHandler):
         if len(path) != 2 or path[0] != "workspaces": self.send_json(404, {"error": {"code": "not_found", "message": "Not found"}}); return
         with db() as connection: row = connection.execute("SELECT * FROM workspaces WHERE handle=?", (path[1],)).fetchone()
         if not row: self.send_json(404, {"error": {"code": "workspace_not_found", "message": "Workspace not found"}}); return
-        remove_workspace_runtime(row)
-        self.send_json(200, {"ref": path[1], "destroyed": True})
+        try:
+            remove_workspace_runtime(row)
+            self.send_json(200, {"ref": path[1], "destroyed": True})
+        except Exception as error:
+            self.send_json(503, {"error": {"code": "workspace_unavailable", "message": str(error)}})
 
     def authorized(self):
         if TOKEN and self.headers.get("Authorization") != f"Bearer {TOKEN}": self.send_json(401, {"error": "Authentication required"}); return False
@@ -399,16 +559,12 @@ class Handler(BaseHTTPRequestHandler):
         values = (handle, payload.get("label"), "starting", payload.get("environment", "linux"), payload.get("architecture", "arm64"), timestamp, timestamp, expiry(payload), json.dumps(limits_value), json.dumps(capabilities), str(workspace_dir))
         with db() as connection: connection.execute("INSERT INTO workspaces VALUES (?,?,?,?,?,?,?,?,?,?,?)", values)
         try:
-            (workspace_dir / "workspace").mkdir(mode=0o700, parents=True)
             applied = []
             baseline_env = {}
             for injection in payload.get("credential_injections") or []:
                 if injection.get("kind") == "env":
                     baseline_env[injection["env_name"]] = str(injection["secret"])
-            docker_args = ["run", "-d", "--name", handle, "--network", NETWORK, "--sysctl", "net.ipv6.conf.all.disable_ipv6=1", "--sysctl", "net.ipv6.conf.default.disable_ipv6=1", "--pids-limit", str(limits_value["pids"]), "--memory", str(limits_value["memory_bytes"]), "--cpus", str(limits_value["cpus"])]
-            docker_args += [item for key in baseline_env for item in ("--env", key)]
-            docker_args += ["-v", f"{workspace_dir / 'workspace'}:/workspace", "-v", f"{workspace_dir}:/runner-output", IMAGE, "sleep", "infinity"]
-            docker(*docker_args, env_values=baseline_env)
+            start_workspace_container(workspace_row(handle), IMAGE, baseline_env)
             BASELINE_ENV_NAMES[handle] = set(baseline_env)
             for injection in payload.get("credential_injections") or []:
                 if injection["kind"] == "env":
@@ -433,12 +589,22 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def create_execution(self, workspace, payload):
+        managed = managed_workspace(workspace)
+        if managed and not CODE_MODE:
+            raise ValueError("code_mode_unavailable")
+        with CODE_MODE.mutex(workspace) if managed else nullcontext():
+            if managed:
+                CODE_MODE.ensure(workspace)
+            return self.create_workspace_execution(workspace, payload, managed)
+
+    def create_workspace_execution(self, workspace, payload, managed):
         with db() as connection: w = connection.execute("SELECT * FROM workspaces WHERE handle=?", (workspace,)).fetchone()
         if not w: raise ValueError("workspace_not_found")
         if w["state"] != "ready": raise ValueError("workspace_not_ready")
         if ("command" in payload) == ("argv" in payload): raise ValueError("invalid_invocation")
         handle = "WSE-" + secrets.token_hex(12)
-        output = Path(w["workspace_dir"]) / handle
+        directory = Path(w["workspace_dir"])
+        output = (directory / "outputs" if managed else directory) / handle
         with db() as connection:
             sequence = int(connection.execute("SELECT COALESCE(MAX(sequence), 0) + 1 FROM executions WHERE workspace_handle=?", (workspace,)).fetchone()[0])
         row = (handle, workspace, sequence, "running", json.dumps({"kind": "shell", "command": payload["command"]} if "command" in payload else {"kind": "argv", "argv": payload["argv"]}), payload.get("cwd", "/workspace"), json.dumps(payload.get("env", {})), json.dumps(sorted((payload.get("secret_env") or {}).keys())), now(), None, None, None, payload.get("timeout_seconds"), str(output))
@@ -535,6 +701,7 @@ class Handler(BaseHTTPRequestHandler):
         if execution_state(row)["state"] != "running": self.send_json(200, execution_json(row)); return
         with lock: process = INTERACTIVE_PROCESSES.get(handle)
         if process and process.poll() is None: process.terminate()
+        elif managed_workspace(row["workspace_handle"]): raise ValueError("execution_cancel_unavailable")
         else: docker("exec", row["workspace_handle"], "/bin/bash", "-lc", "kill -TERM -- -1", check=False)
         with db() as connection: connection.execute("UPDATE executions SET state=?, finished_at=? WHERE handle=?", ("cancelled", now(), handle))
         with db() as connection: row = connection.execute("SELECT * FROM executions WHERE handle=?", (handle,)).fetchone()
@@ -544,6 +711,12 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if not TOKEN:
         raise SystemExit("WORKSPACE_RUNNER_TOKEN is required")
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lease = (ROOT / "runner.lock").open("a")
+    try:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("A Workspace runner already owns this storage directory") from None
     setup()
     threading.Thread(target=reaper_loop, daemon=True).start()
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

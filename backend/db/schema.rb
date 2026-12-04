@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_01_130000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_04_120000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -543,10 +543,12 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_01_130000) do
     t.datetime "updated_at", null: false
     t.bigint "user_id", null: false
     t.string "workspace_root", default: "/workspace", null: false
+    t.boolean "managed_code_mode", default: false, null: false
     t.index ["legacy_ref"], name: "index_workspaces_on_legacy_ref"
     t.index ["user_id", "public_number"], name: "index_workspaces_on_user_id_and_public_number", unique: true
     t.index ["user_id", "ref"], name: "index_workspaces_on_user_id_and_ref", unique: true
     t.index ["user_id", "state"], name: "index_workspaces_on_user_id_and_state"
+    t.index ["user_id"], name: "index_workspaces_on_managed_code_mode_owner", unique: true, where: "managed_code_mode"
     t.index ["user_id"], name: "index_workspaces_on_user_id"
   end
 
