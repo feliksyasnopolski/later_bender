@@ -29,6 +29,27 @@ test("MCP requires bearer auth and advertises protected-resource metadata", asyn
   });
 });
 
+test("MCP initialize does not inject generic server instructions into every client tool exchange", async () => {
+  const token = "test-token";
+  const verifier = async (received: string): Promise<AuthInfo> => {
+    assert.equal(received, token);
+    return { token, clientId: "test-client", scopes: ["mcp"], expiresAt: 2_000_000_000 };
+  };
+  await withApp(async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {
+        protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test-client", version: "1" },
+      } }),
+    });
+    assert.equal(response.status, 200);
+    const result = (await response.json()).result;
+    assert.equal(result.serverInfo.name, "later-bender");
+    assert.equal(result.instructions, undefined);
+  }, verifier);
+});
+
 test("MCP recognizes OpenAI and Claude per-conversation metadata", async () => {
   const token = "test-token";
   const authInfo: AuthInfo = { token, clientId: "test-client", scopes: ["mcp"], expiresAt: 2_000_000_000 };

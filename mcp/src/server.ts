@@ -173,13 +173,10 @@ export function createApp(
     },
   );
   app.all("/mcp", auth, async (request, response) => {
-    const server = new McpServer(
-      { name: "later-bender", version: "0.1.0" },
-      {
-        instructions:
-          "Later Bender stores explicit durable user state. Tasks are actionable work. Notes are durable non-actionable context such as ideas, decisions, findings, hypotheses, possible directions, constraints, observations, and discussion results. Projectless Notes are user-level durable memory; Project Notes belong to one project. Use search_memory for recall when the location is unknown or may be either a Task or Note. Use list_tasks/list_notes to browse a known scope with structured filters. Search and list results are summaries; use get_task/get_note for complete content. When a Task synthesizes existing Notes, attach materially relevant Notes with related_note_ids. Work contexts are selected per host conversation using supported host-provided session metadata, scoped to the authenticated actor. work_context_start binds the new context to this conversation; work_context_select explicitly resumes and transfers the binding to this conversation. Calls with host conversation identity can omit context_id on context-sensitive tools, which resolve the conversation's selected context. Passing context_id explicitly is an intentional override; explicit IDs remain required for clients without conversation metadata. The conversation identifier is not authorization. If no selected context exists for this conversation, start one or select one; never guess from contexts owned by other conversations.",
-      },
-    );
+    // Avoid server-level onboarding instructions: some MCP clients reinsert
+    // them into model context on every tool call, even for unrelated tools.
+    // Each tool advertises its own usage, and Code Mode orients new sessions.
+    const server = new McpServer({ name: "later-bender", version: "0.1.0" });
     const meta = request.body?.params?._meta;
     const sessions = [
       meta?.["openai/session"],
