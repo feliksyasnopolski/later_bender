@@ -28,4 +28,33 @@ RSpec.describe "Managed Code Mode Workspace", type: :request do
     get "/api/workspaces/#{workspace.ref}", headers: json_headers(other_token)
     expect(response).to have_http_status(:not_found)
   end
+
+  it "requires both bridge and user credentials, and never resolves a session against another user's Workspace" do
+    key = "local-bridge-key"
+    allow(ENV).to receive(:[]).and_call_original
+    allow(ENV).to receive(:[]).with("LB_CODE_MODE_BRIDGE_KEY").and_return(key)
+    owner = create(:user)
+    other = create(:user)
+    _, owner_token = ApiToken.issue!(user: owner, name: "owner")
+    _, other_token = ApiToken.issue!(user: other, name: "other")
+    workspace = owner.workspaces.create!(Workspace.hosted_attributes({ "ref" => "WSR-managed" }, {}).merge(managed_code_mode: true))
+    session = "JS-#{'a' * 48}"
+    path = "/internal/code-mode"
+    runner = instance_double(WorkspaceRunnerClient)
+    allow(WorkspaceRunnerClient).to receive(:new).and_return(runner)
+
+    body = { code_mode_payload: { action: "observe", session: session, user_id: owner.id, workspace: workspace.ref } }.to_json
+    post path, params: body, headers: json_headers(owner_token)
+    expect(response).to have_http_status(:not_found)
+    post path, params: body, headers: json_headers.merge("X-Code-Mode-Key" => key)
+    expect(response).to have_http_status(:unauthorized)
+    post path, params: body, headers: json_headers(other_token).merge("X-Code-Mode-Key" => key)
+    expect(response).to have_http_status(:not_found)
+
+    expect(runner).to receive(:request).with(:post, "/workspaces/WSR-managed/code-mode/observe", { "session" => session, "projection" => true })
+      .and_raise(WorkspaceRunnerClient::Unavailable.new("cell_not_found", code: "cell_not_found"))
+    post path, params: body, headers: json_headers(owner_token).merge("X-Code-Mode-Key" => key)
+    expect(response).to have_http_status(:not_found)
+    expect(json_body.dig("error", "code")).to eq("not_found")
+  end
 end

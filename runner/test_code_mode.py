@@ -9,15 +9,17 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
 from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-from code_mode_runtime import CodeMode
+from code_mode_runtime import CodeMode, MAX_RETAINED_SESSIONS, MAX_SESSION_CELLS
 
 
 IMAGE = os.environ.get("LB_CODE_MODE_TEST_IMAGE")
@@ -44,12 +46,45 @@ class CodeModeJournalTest(unittest.TestCase):
             runtime = CodeMode(connect, Path(directory) / "logs", None, None, None)
             runtime.closed.set()
             worker = SimpleNamespace(workspace="WSR-test", session="alpha", epoch=1, pid=2, broken=False,
-                                     pending=None, retired=False, messages=SimpleNamespace(put=send))
+                                     pending=None, retired=False, enqueue=send)
             runtime.workers[(worker.workspace, worker.session)] = worker
             with closing(connect()) as db:
                 id = runtime.submit(db, worker.workspace, worker.session, {"source": "2 + 3"})
             runtime.message(worker, {"type": "start", "id": id})
             self.assertEqual([("dispatched", "2 + 3"), ("started", "2 + 3")], [tuple(row) for row in phases])
+
+    def test_retention_reclaims_only_dormant_sessions_and_keeps_latest_other_cells(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ledger.sqlite3"
+
+            def connect():
+                connection = sqlite3.connect(path)
+                connection.row_factory = sqlite3.Row
+                return connection
+
+            runtime = CodeMode(connect, Path(directory) / "logs", None, None, None)
+            runtime.closed.set()
+            workspace = "WSR-test"
+            runtime.workers[(workspace, "live")] = object()
+
+            def cell(db, session, id):
+                db.execute("INSERT INTO code_cells (id,workspace,session,epoch,source,accepted,finished,phase) VALUES (?,?,?,1,'code',0,1,'ok')",
+                           (id, workspace, session))
+                db.execute("INSERT INTO code_sdk_calls VALUES (?,1,'create_note','digest','returned',NULL)", (id,))
+                runtime.log_path(workspace, id).write_text("spill")
+
+            with closing(connect()) as db, db:
+                for session in ["live", *map(str, range(MAX_RETAINED_SESSIONS - 1))]:
+                    db.execute("INSERT INTO code_sessions (workspace,session,epoch) VALUES (?,?,1)", (workspace, session))
+                    cell(db, session, "initial-" + session)
+                for index in range(MAX_SESSION_CELLS + 4):
+                    cell(db, "live", str(index))
+                runtime.prune(db, workspace, "live", reclaim_session=True)
+                self.assertEqual(MAX_SESSION_CELLS, db.execute("SELECT COUNT(*) FROM code_cells WHERE session='live'").fetchone()[0])
+                self.assertIsNone(db.execute("SELECT 1 FROM code_sessions WHERE session='0'").fetchone())
+                self.assertIsNotNone(db.execute("SELECT 1 FROM code_cells WHERE id='initial-1'").fetchone())
+                self.assertFalse(runtime.log_path(workspace, "initial-0").exists())
+                self.assertIsNone(db.execute("SELECT 1 FROM code_sdk_calls WHERE cell='initial-0'").fetchone())
 
 
 @unittest.skipUnless(IMAGE, "set LB_CODE_MODE_TEST_IMAGE to a local Code Mode image")
@@ -70,6 +105,8 @@ class CodeModeAcceptance(unittest.TestCase):
                    WORKSPACE_RUNNER_PORT=str(self.port), WORKSPACE_STORAGE=self.storage.name,
                    WORKSPACE_CODE_MODE_IMAGE=IMAGE, WORKSPACE_IMAGE=IMAGE, WORKSPACE_DOCKER_NETWORK="none",
                    WORKSPACE_REAPER_INTERVAL_SECONDS="1")
+        if hasattr(self, "sdk_url"):
+            env.update(LB_CODE_MODE_MCP_URL=self.sdk_url, LB_CODE_MODE_BRIDGE_KEY="local-sdk-key")
         self.process = subprocess.Popen([sys.executable, str(RUNNER)], env=env)
         self.until(lambda: self.request("/health"), lambda value: value.get("ok"))
 
@@ -99,6 +136,74 @@ class CodeModeAcceptance(unittest.TestCase):
         request = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data, headers, method=method)
         with urllib.request.urlopen(request, timeout=35) as response:
             return json.load(response)
+
+    def test_projected_output_and_sdk_journal_across_an_ambiguous_callback(self):
+        storage = Path(self.storage.name)
+        observed = []
+
+        class Callback(BaseHTTPRequestHandler):
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                with closing(sqlite3.connect(storage / "runner.sqlite3")) as db:
+                    state = db.execute("SELECT state FROM code_sdk_calls WHERE name=? ORDER BY rowid DESC LIMIT 1",
+                                       (request["name"],)).fetchone()[0]
+                observed.append((self.headers["Authorization"], self.headers["X-Code-Mode-Key"], state, request))
+                if request["args"]["title"] == "Unconfirmed":
+                    self.send_error(503)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"value":{"note":{"id":123}}}')
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Callback) as callback:
+            thread = threading.Thread(target=callback.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.sdk_url = f"http://127.0.0.1:{callback.server_port}"
+                self.stop_runner()
+                self.start_runner()
+                workspace = self.provision()
+                session = "JS-" + "a" * 48
+                first = self.action(workspace, "submit", session=session, projection=True, allow_create=True,
+                                    sdk_token="caller-token", sdk_names=["create_note"], conversation="caller-conversation",
+                                    source='console.log("π🍊"); await lb.create_note({title:"Confirmed"})', max_chars=2, wait_seconds=3)
+                self.assertEqual("ok", first["status"])
+                self.assertEqual("π🍊", first["sections"][0]["text"])
+                self.assertEqual(2, first["next_since"])
+                self.assertTrue(first["more"])
+                self.assertEqual([{"id": 123}], first["sdk_recent"][0]["result"]["refs"])
+                rest = self.action(workspace, "observe", session=session, projection=True, id=first["id"], since=2, wait_seconds=0)
+                self.assertEqual([{"kind": "stdout", "text": "\n"}, {"kind": "value (JSON)", "text": '{"note":{"id":123}}'}], rest["sections"])
+                self.assertFalse(rest["more"])
+
+                ambiguous = self.action(workspace, "submit", session=session, projection=True, allow_create=False,
+                                        sdk_token="caller-token", sdk_names=["create_note"],
+                                        source='await lb.create_note({title:"Unconfirmed"})', wait_seconds=3)
+                self.assertEqual("backend_unavailable", ambiguous["outcome"]["error"]["code"])
+                self.assertEqual(1, ambiguous["sdk_unresolved"])
+                self.assertEqual("unresolved", ambiguous["sdk_recent"][0]["state"])
+                self.assertEqual(2, len(observed))  # No automatic retry.
+                self.assertEqual(("Bearer caller-token", "local-sdk-key", "intent"), observed[0][:3])
+                self.assertEqual("intent", observed[1][2])
+                self.assertEqual("caller-conversation", observed[0][3]["conversation"])
+                self.assertNotIn(b"caller-token", (storage / "runner.sqlite3").read_bytes())
+                # Leaving a call unawaited does not keep a usable Promise or
+                # cause an unhandled rejection to take down the interpreter.
+                pending = self.action(workspace, "submit", session=session, projection=True, allow_create=False,
+                                      sdk_token="caller-token", sdk_names=["create_note"],
+                                      source='let unfinished = lb.create_note({title:"Unconfirmed"}); 42', wait_seconds=3)
+                self.assertEqual("ok", pending["status"])
+                next_cell = self.action(workspace, "submit", session=session, projection=True, allow_create=False,
+                                        sdk_token="caller-token", sdk_names=["create_note"],
+                                        source='try { await unfinished; } catch (error) { console.log(error.code); }', wait_seconds=3)
+                self.assertEqual("ok", next_cell["status"])
+                self.assertEqual("cell_settled\n", next_cell["sections"][0]["text"])
+            finally:
+                callback.shutdown()
+                thread.join()
 
     def provision(self, owner=1):
         row = self.request("/code-mode/workspaces", {"owner": owner})
@@ -294,10 +399,15 @@ class CodeModeAcceptance(unittest.TestCase):
         self.assertEqual({"workspace", "outputs"}, {Path(mount["Source"]).name for mount in mounts})
         second_user = self.provision(2)
         self.assertNotEqual(workspace, second_user)
-        ordinary = self.request("/workspaces", {"ttl_seconds": 3600})
+        ordinary = self.request("/workspaces", {"ttl_seconds": 3600, "credential_injections": [
+            {"ref": "C-test", "kind": "env", "env_name": "LB_TEST_SECRET", "secret": "local = fixture"}]})
         self.workspaces.add(ordinary["ref"])
         self.assertIsNotNone(ordinary["expires_at"])
         self.assertFalse(ordinary["capabilities"].get("code_mode"))
+        normal_shell = self.request(f"/workspaces/{ordinary['ref']}/executions", {"argv": ["printenv", "LB_TEST_SECRET"]})
+        self.until(lambda: self.request(f"/executions/{normal_shell['ref']}"), lambda result: result["state"] == "exited")
+        normal_output = self.request(f"/executions/{normal_shell['ref']}/output", {"stream": "stdout"})
+        self.assertEqual("local = fixture\n", normal_output["data"])
         shell = self.request(f"/workspaces/{workspace}/executions", {"command": "mkdir -p shared; echo shared > shared/shell"})
         self.until(lambda: self.request(f"/executions/{shell['ref']}"), lambda result: result["state"] == "exited")
         self.assertEqual("shared", self.value(self.submit(workspace, "require('node:fs').readFileSync('/workspace/shared/shell','utf8').trim()", wait_seconds=3)))

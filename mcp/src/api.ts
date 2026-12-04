@@ -33,6 +33,8 @@ export type ApiErrorCode =
   | "credential_conflict"
   | "credential_injection_failed"
   | "context_selection_required"
+  | "no_session_identity"
+  | "code_mode_unavailable"
   | "target_not_found"
   | "executor_unsupported";
 
@@ -194,6 +196,14 @@ export class LaterBenderApi {
     return this.request<{ context: unknown }>(
       `/api/work-context${query(this.contextSelector(contextId))}`,
     );
+  }
+
+  codeMode(payload: Record<string, unknown>, bridgeKey: string) {
+    return this.request<Record<string, any>>("/internal/code-mode", {
+      ...json("POST", { code_mode_payload: payload }),
+      headers: { "X-Code-Mode-Key": bridgeKey },
+      redirect: "error",
+    });
   }
   listWorkContexts(input: { limit?: number; beforeId?: number } = {}) {
     return this.request<{ contexts: unknown[]; next_before_id: number | null }>(

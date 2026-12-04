@@ -44,7 +44,7 @@ The runner reaper removes expired containers and metadata, and the Rails
 currently a soft limit; a hard quota is intentionally not added until it can
 be done without disproportionate machinery.
 
-## Code Mode prototype (LB-137)
+## Code Mode (LB-138)
 
 Build the derivative image from a built Workspace image. On a local amd64
 Docker host a Node 22+ Debian image also works for the runner acceptance tests:
@@ -58,18 +58,56 @@ npm --prefix runner/code_mode test
 LB_CODE_MODE_TEST_IMAGE=later-bender-code-mode:local python3 -m unittest discover -s runner
 ```
 
-Set `WORKSPACE_CODE_MODE_IMAGE` on a **local** runner to enable the prototype.
-From a local Rails console, `WorkspaceCodeMode.new(user: user)` accepts `call`
-with internal actions such as `call("submit", { session: "alpha", source:
-"let x = await Promise.resolve(6); x * 7", wait_seconds: 1 })`. Use `observe`
-with the session and cell `id` (omit the ID for latest), `cancel` for a
-cooperative request, and `log` with a byte `offset` for base64 chunks of the
-stored JSONL stream. `reset-interpreter` takes a session; `reset-container`
-affects all its sessions. The service uses the selected user, not an owner from
-the cell payload. The resulting Workspace can be inspected and used through
-ordinary Workspace operations without changing the selected development
-Workspace. Ordinary non-interactive shell cancellation is unavailable on the
-managed Workspace because the legacy fallback signals the whole container.
+For local acceptance, set `WORKSPACE_CODE_MODE_IMAGE` on the runner and the
+same private `LB_CODE_MODE_BRIDGE_KEY` on MCP, Rails and the runner. Set
+`LB_CODE_MODE_MCP_URL` on the runner to the host-reachable MCP base URL (without
+`/mcp`) for SDK callbacks. Keep the bridge endpoints private and use TLS if a
+connection leaves the trusted transport. The runner also needs its existing
+`WORKSPACE_RUNNER_TOKEN` authentication. Neither key nor the submitting user's
+bearer is passed to the container; the bearer stays in runner memory for the
+cell and is verified on each SDK call. Configure comma-separated approved
+OAuth client IDs in `LB_CODE_MODE_ANTHROPIC_CLIENT_IDS` and/or
+`LB_CODE_MODE_OPENAI_CLIENT_IDS` on MCP to enable each host's session metadata.
+Applications outside those lists, including legacy API tokens, use explicit
+`session:"new"` and reuse the returned session. Session refs are user-scoped,
+not credentials. All ordinary Workspace tools remain usable for the managed
+Workspace without implicitly selecting it. Non-interactive Workspace shell
+cancellation remains unavailable there because the legacy fallback signals
+the whole container.
+
+```js
+// js_run({session:"new", code: `
+const projectPage = await lb.list_projects({limit: 5});
+lb.progress("Read projects");
+projectPage
+// `})
+```
+
+`js_wait` defaults to the latest cell in its session. Use its `id` for a stable
+reference and feed `next_since` back as `since` to page committed output. The
+cursor counts Unicode code points in the concatenated section bodies: logs
+in append order, followed by any persisted JSON value. Sections identify the
+stream (or `value (JSON)`); concatenate value segments before parsing. `more`
+means more output is already available. A running cell can append output after
+`more:false`. The text-only response starts with a JSON header. `max_chars`
+bounds section bodies (default 4,000, max 16,384), plus a bounded header and
+section count. Output above the per-cell spill cap is explicitly discarded.
+
+`lb.help()` lists operations and helpers; `await lb.help("get_task")` returns
+the tool description and TypeScript declarations from MCP's input and output
+schemas. Operations with no output schema have `unknown` output, and open
+portions of existing schemas stay open. Methods use the same argument objects,
+business rules and responses as granular tools, with the MCP envelope removed.
+Use `for await (const page of lb.paginate(lb.list_tasks, { project }))` to
+consume cursor-based pages. `LbError` has `code`, `message` and `retryable`;
+retryable is a hint, never a replay instruction. Await SDK calls in the cell
+that initiated them. A pending call handle rejects if that cell settles, and
+the underlying operation may still have an effect. SDK arguments/replies are
+capped at 96 KiB / 2 MiB. For larger embedded Files prefer bounded reads or an
+authorized resource link. Hosted file operations refuse symlinks in paths
+resolved by the host. Hosted environment credentials containing newlines must
+use file bindings; public execution environment values are passed to Docker
+without changing the host CLI environment.
 
 ### Semantics and recovery
 
@@ -94,14 +132,24 @@ managed Workspace because the legacy fallback signals the whole container.
   `lost, ran:false`; unresolved dispatched or started cells are
   `lost, ran:"unknown"`. `started` means permission was committed, so a crash
   immediately after that commit is still ambiguous.
-- Waiting only observes. The two-second queued indicator is a start-ack
-  threshold, not an execution deadline or a heartbeat. Deadlines and cancel
+- Waiting only observes. The runner's local HTTP observation window is 0–5s
+  (default 1s); provisioning, locking and transport overhead are separate.
+  Claude.ai transport calibration is LB-139. The two-second queued indicator
+  is a start-ack threshold. The worker emits a heartbeat when its event loop
+  can run. Deadlines and cancel
   requests signal the cell cooperatively. `cancelling` and `abandoned` are
   nonterminal; a cell that later settles reports its actual result. The
-  prototype `lb.signal`, `lb.sh`, `lb.fetch`, and `lb.progress` use per-cell
+  `lb.signal`, `lb.sh`, `lb.fetch`, `lb.progress` and the SDK use per-cell
   async context. Cancellation signals the tracked shell child without killing
   the interpreter. Raw Node effects, grandchildren, and detached callbacks
   may outlive the cell; no claim is made that cancellation undoes effects.
+  The host also gates SDK dispatch against the durable cell. It journals
+  operation name and an argument digest before dispatch, and result identifiers
+  or a reported error before delivering the result. Inspect `sdk_unresolved`
+  and `sdk_recent` after an interrupted request. An in-flight operation can
+  commit even if the cell is cancelled or the callback is lost. No call is
+  automatically retried; with a lost `session:"new"` response, even its generated
+  session ref may be unknown to a client without authenticated host identity.
 - Completed values and the last-known binding manifest commit in the same
   SQLite transaction. Plain JSON data and an explicit `undefined` marker are
   supported. Cycles, BigInt, Map/Set, Buffer, class instances, accessors and
@@ -116,15 +164,19 @@ managed Workspace because the legacy fallback signals the whole container.
   the runner disk or filesystem is outside this guarantee. No heap snapshot
   or exactly-once external side effects are offered.
 - The Workspace has no idle timeout. The profile caps it at 1.5 CPUs, 1 GiB
-  and 128 PIDs, or the runner's ordinary limit if lower. It admits eight
-  conversations, each with up to 16 started cells and 64 unresolved cells.
-  A container reset/replacement affects
-  every conversation there; a supervisor restart fences its old container on
-  first use. Both report the last known binding manifest and increment epochs.
+  and 128 PIDs, or the runner's ordinary limit if lower. It admits eight live
+  interpreters with up to four started and 16 unresolved cells each, plus
+  dormant session history (32 total session identities). Interpreter reset
+  releases a live slot; oldest dormant identities can be reclaimed under
+  pressure. At admission old finished cells are pruned (64 per Workspace and
+  up to 16 prior finished cells in the submitted session); the latest retained
+  cell per session is preserved. Unresolved cells are never evicted to free
+  capacity. Each source is capped at 64 KiB, raw logs at 1 MiB and serialized
+  values at 256 KiB. Journal entries share the cell retention window. User
+  files are outside ledger retention, within the runner's existing soft disk
+  limit. A container reset/replacement affects every conversation and ordinary
+  shell execution there and can discard the writable layer. A supervisor
+  restart fences its old container on first use. Reset and loss report epochs
+  and the last-known binding manifest (bounded to 32 entries), not a heap snapshot.
   Conversations have separate processes, but share the same user's OS and
   filesystem authority. This is not a security boundary between conversations.
-
-LB-138 owns trusted session resolution, public MCP tools, the authenticated LB
-SDK and mutation journaling, retention and session management, and final
-response/observation limits. Output and return values have per-cell caps;
-total ledger retention and host disk quota remain prototype limitations.

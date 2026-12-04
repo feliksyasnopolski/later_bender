@@ -1,6 +1,7 @@
 """Host-side Code Mode supervisor. Workers have no access to the runner DB."""
 
 import base64
+import hashlib
 import json
 import os
 import queue
@@ -11,11 +12,19 @@ import subprocess
 import threading
 import time
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+
+import code_mode_bridge as bridge
 
 
 MAX_SESSIONS = 8
-MAX_ACTIVE = 16  # Started and awaiting settlement, per interpreter.
-MAX_PENDING = 64  # Per interpreter, including started cells.
+MAX_RETAINED_SESSIONS = 32
+MAX_ACTIVE = 4  # Started and awaiting settlement, per interpreter.
+MAX_PENDING = 16  # Per interpreter, including started cells.
+MAX_RETAINED_CELLS = 64  # Finished, per managed Workspace.
+MAX_SESSION_CELLS = 16   # Finished, per interpreter identity.
+MAX_SDK_CALLS = 128      # Per cell, including reads.
+MAX_CONCURRENT_SDK_CALLS = 16  # Host-wide; no unbounded executor queue.
 MAX_SOURCE = 64 * 1024
 MAX_LOG = 1024 * 1024
 CHUNK_SIZE = 16 * 1024
@@ -61,7 +70,7 @@ class Worker:
         self.broken = False
         self.failure = None
         self.retired = False
-        self.messages = queue.Queue()
+        self.messages = queue.Queue(maxsize=64)
         self.process = subprocess.Popen(
             ["docker", "exec", "-i", workspace, "/bin/bash", "-c", LAUNCH, "--", session, WORKER_SCRIPT, self.token],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -70,6 +79,13 @@ class Worker:
     def start(self):
         threading.Thread(target=self.read, daemon=True).start()
         threading.Thread(target=self.write, daemon=True).start()
+
+    def enqueue(self, message):
+        try:
+            self.messages.put_nowait(message)
+        except queue.Full:
+            self.failure = "interpreter_backpressure"
+            self.broken = True
 
     def read(self):
         try:
@@ -96,7 +112,7 @@ class Worker:
 
     def retire(self):
         self.retired = True
-        self.messages.put(None)
+        self.enqueue(None)
         # The container worker is fenced separately. Closing the Docker client
         # alone does not stop a synchronous loop inside a Docker exec.
         self.process.kill()
@@ -115,6 +131,9 @@ class CodeMode:
         self.workers = {}
         self.generations = {}
         self.locks = {}
+        self.sdk_contexts = {}
+        self.sdk_slots = threading.BoundedSemaphore(MAX_CONCURRENT_SDK_CALLS)
+        self.sdk_pool = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_SDK_CALLS)
         self.registry = threading.Lock()
         self.closed = threading.Event()
         with closing(self.connect()) as db, db:
@@ -132,7 +151,16 @@ class CodeMode:
                 log_truncated INTEGER NOT NULL DEFAULT 0
               );
               CREATE INDEX IF NOT EXISTS code_cell_sessions ON code_cells (workspace, session);
+              CREATE TABLE IF NOT EXISTS code_sdk_calls (
+                cell TEXT NOT NULL, seq INTEGER NOT NULL, name TEXT NOT NULL, args_digest TEXT NOT NULL,
+                state TEXT NOT NULL, result TEXT, PRIMARY KEY (cell, seq)
+              );
             """)
+            retained = {f"{row['workspace']}.{row['id']}.jsonl" for row in db.execute(
+                "SELECT workspace, id FROM code_cells WHERE log_bytes > 0")}
+            for path in self.storage.glob("WSR-*.CELL-*.jsonl"):
+                if path.name not in retained:
+                    path.unlink()
         threading.Thread(target=self.monitor, daemon=True).start()
 
     def mutex(self, workspace):
@@ -210,7 +238,7 @@ class CodeMode:
                         UPDATE code_cells SET phase='started', started=?, deadline=?+timeout
                         WHERE id=? AND phase='dispatched' AND cancel_requested IS NULL
                     """, (started, started, id)).rowcount == 1
-                worker.messages.put({"type": "start", "id": id, "granted": granted})
+                worker.enqueue({"type": "start", "id": id, "granted": granted})
                 worker.pending = None
             else:
                 cell = db.execute("""
@@ -222,13 +250,21 @@ class CodeMode:
                     result = message["result"]
                     if result["status"] not in ("ok", "error"):
                         raise ValueError("invalid_worker_result")
+                    encoded_result = json.dumps(result, separators=(",", ":"))
+                    if len(encoded_result) > 1024 * 1024:
+                        raise ValueError("invalid_worker_result")
+                    bindings = message["manifest"]
+                    manifest = {"bindings": bindings[:32], "truncated": len(bindings) > 32 or message.get("manifest_truncated", False)}
                     with db:
                         db.execute("UPDATE code_cells SET phase=?, finished=?, outcome=? WHERE id=?",
-                                   (result["status"], time.time(), json.dumps(result), cell["id"]))
+                                   (result["status"], time.time(), encoded_result, cell["id"]))
                         db.execute("UPDATE code_sessions SET manifest=? WHERE workspace=? AND session=? AND epoch=?",
-                                   (json.dumps(message["manifest"]), worker.workspace, worker.session, worker.epoch))
+                                   (json.dumps(manifest), worker.workspace, worker.session, worker.epoch))
+                    self.sdk_contexts.pop(cell["id"], None)
                 elif kind == "log":
                     self.log(db, cell, message)
+                elif kind == "sdk":
+                    self.sdk(db, worker, cell, message)
             self.dispatch(db, worker)
 
     def dispatch(self, db, worker):
@@ -248,10 +284,89 @@ class CodeMode:
             with db:
                 db.execute("UPDATE code_cells SET phase='dispatched', dispatched=? WHERE id=?", (time.time(), job["id"]))
             worker.pending = job["id"]
-            worker.messages.put({"type": "dispatch", **dict(job)})
+            message = {"type": "dispatch", **dict(job)}
+            if job["id"] in self.sdk_contexts:
+                message["sdk_names"] = self.sdk_contexts[job["id"]]["names"]
+            worker.enqueue(message)
+
+    def sdk(self, db, worker, cell, message):
+        id, seq, name = cell["id"], message["seq"], message["name"]
+        if type(seq) is not int or not 1 <= seq <= 2**31 - 1:
+            raise ValueError("invalid_sdk_sequence")
+        context = self.sdk_contexts.get(id)
+        request = {"name": name, "args": message["args"]}
+        if context and context["conversation"]:
+            request["conversation"] = context["conversation"]
+        body = json.dumps(request, separators=(",", ":"), allow_nan=False).encode()
+        if cell["cancel_requested"] is not None or (cell["deadline"] and time.time() >= cell["deadline"]):
+            error = bridge.failure("cell_cancelled", "Cell cancelled or deadline elapsed")
+        elif not context:
+            error = bridge.failure("code_mode_unavailable", "SDK is not available for this cell")
+        elif not isinstance(name, str) or (name not in context["names"] and name != "$help") or not isinstance(message["args"], dict):
+            error = bridge.failure("validation_failed", "Invalid SDK method or argument object")
+        elif len(body) > bridge.MAX_REQUEST:
+            error = bridge.failure("sdk_request_too_large", "SDK arguments exceed the 96 KiB transport limit")
+        elif seq <= context["last_seq"]:
+            return  # Duplicate worker message: never replay an operation.
+        elif context["count"] >= MAX_SDK_CALLS or not self.sdk_slots.acquire(blocking=False):
+            error = bridge.failure("sdk_capacity", "SDK call capacity reached; no operation was sent", True)
+        else:
+            context["count"] += 1
+            context["last_seq"] = seq
+            journal = not name.startswith("$")
+            try:
+                if journal:
+                    with db:
+                        db.execute("INSERT INTO code_sdk_calls VALUES (?, ?, ?, ?, 'intent', NULL)",
+                                   (id, seq, name, hashlib.sha256(body).hexdigest()))
+                self.sdk_pool.submit(self.finish_sdk, worker, id, seq, context["token"], body, journal)
+            except BaseException:
+                self.sdk_slots.release()
+                raise
+            return
+        worker.enqueue({"type": "sdk", "id": id, "seq": seq, **error})
+
+    def finish_sdk(self, worker, id, seq, token, body, journal):
+        try:
+            with self.mutex(worker.workspace), closing(self.connect()) as db:
+                row = db.execute("SELECT phase, cancel_requested, deadline FROM code_cells WHERE id=?", (id,)).fetchone()
+                allowed = (not worker.retired and not worker.broken and row and row["phase"] == "started" and row["cancel_requested"] is None
+                           and (not row["deadline"] or time.time() < row["deadline"]))
+            # Once admitted here the operation is in flight. Cancellation can
+            # still prevent later calls, but cannot undo this HTTP request.
+            result = bridge.call(token, body) if allowed else bridge.failure("cell_inactive", "Cell stopped before SDK dispatch")
+            no_effects = result.pop("no_effects", False)
+            with self.mutex(worker.workspace), closing(self.connect()) as db:
+                if journal:
+                    error = result.get("error")
+                    if error:
+                        code = error["code"]
+                        state = "not_sent" if not allowed else "unresolved"
+                        if no_effects:
+                            state = "rejected"
+                        summary = {"code": code}
+                    else:
+                        state, summary = "returned", {"refs": bridge.references(result["value"])}
+                    with db:
+                        db.execute("UPDATE code_sdk_calls SET state=?, result=? WHERE cell=? AND seq=?",
+                                   (state, json.dumps(summary), id, seq))
+                if id in self.sdk_contexts and not worker.retired:
+                    worker.enqueue({"type": "sdk", "id": id, "seq": seq, **result})
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+            # Without a durable result, fence this worker and leave the intent
+            # unresolved rather than claiming the operation did not happen.
+            worker.broken = True
+            worker.failure = "sdk_journal_failed"
+        finally:
+            self.sdk_slots.release()
 
     def log(self, db, cell, message):
         path = self.log_path(cell["workspace"], cell["id"])
+        if message["stream"] not in ("stdout", "stderr", "progress"):
+            raise ValueError("invalid_log_stream")
+        data = base64.b64decode(message["data"], validate=True)
+        if len(data) > MAX_LOG:
+            raise ValueError("invalid_log_length")
         # Bounded by the worker's raw byte cap plus base64/record overhead;
         # separately cap record-heavy log streams on the host.
         record = json.dumps({"stream": message["stream"], "base64": message["data"]}).encode() + b"\n"
@@ -285,12 +400,17 @@ class CodeMode:
         with closing(self.connect()) as db, db:
             sessions = db.execute(f"SELECT * FROM code_sessions WHERE {scope} ORDER BY session", args).fetchall()
             for row in sessions:
-                loss = {"reason": reason, "epoch": row["epoch"], "last_known_bindings": json.loads(row["manifest"])}
+                manifest = json.loads(row["manifest"])
+                if isinstance(manifest, list):  # Pre-existing Stage 1 ledger.
+                    manifest = {"bindings": manifest[:32], "truncated": len(manifest) > 32}
+                loss = {"reason": reason, "epoch": row["epoch"], "last_known_bindings": manifest["bindings"],
+                        "bindings_truncated": manifest["truncated"]}
                 jobs = db.execute("""
                     SELECT id, phase FROM code_cells WHERE workspace=? AND session=? AND epoch=?
                     AND phase IN ('accepted','dispatched','started') ORDER BY rowid
                 """, (workspace, row["session"], row["epoch"])).fetchall()
                 for job in jobs:
+                    self.sdk_contexts.pop(job["id"], None)
                     revoked = job["phase"] == "accepted" and reason.endswith("_reset")
                     result = {"status": "cancelled" if revoked else "lost", "reason": reason,
                               "ran": False if job["phase"] == "accepted" else "unknown"}
@@ -314,31 +434,36 @@ class CodeMode:
 
     def cancel(self, db, worker, id, reason):
         with db:
-            db.execute("""
+            revoked = db.execute("""
                 UPDATE code_cells SET phase='cancelled', cancel_requested=?, cancel_reason=?, finished=?, outcome=?
                 WHERE id=? AND phase IN ('accepted','dispatched')
-            """, (time.time(), reason, time.time(), json.dumps({"status": "cancelled", "ran": False, "reason": reason}), id))
+            """, (time.time(), reason, time.time(), json.dumps({"status": "cancelled", "ran": False, "reason": reason}), id)).rowcount
             requested = db.execute("""
                 UPDATE code_cells SET cancel_requested=?, cancel_reason=? WHERE id=? AND phase='started' AND cancel_requested IS NULL
             """, (time.time(), reason, id)).rowcount
         if requested and worker:
-            worker.messages.put({"type": "cancel", "id": id})
+            worker.enqueue({"type": "cancel", "id": id})
+        if revoked:
+            self.sdk_contexts.pop(id, None)
 
     def submit(self, db, workspace, session, payload):
         source, label, timeout = payload.get("source"), payload.get("label"), payload.get("timeout_seconds")
-        if not isinstance(source, str) or len(source.encode()) > MAX_SOURCE:
+        if not isinstance(source, str) or len(source.encode(errors="surrogatepass")) > MAX_SOURCE or any(0xD800 <= ord(c) <= 0xDFFF for c in source):
             raise ValueError("invalid_source")
         if label is not None and (not isinstance(label, str) or len(label) > 160):
             raise ValueError("invalid_label")
         if timeout is not None and (type(timeout) not in (int, float) or not 0 < timeout <= 3600):
             raise ValueError("invalid_timeout")
         row = db.execute("SELECT * FROM code_sessions WHERE workspace=? AND session=?", (workspace, session)).fetchone()
-        if not row:
-            if db.execute("SELECT COUNT(*) FROM code_sessions WHERE workspace=?", (workspace,)).fetchone()[0] >= MAX_SESSIONS:
-                raise ValueError("session_limit")
-            epoch = 1
-        else:
-            epoch = row["epoch"]
+        if not row and payload.get("allow_create", True) is not True:
+            raise ValueError("session_not_found")
+        worker = self.workers.get((workspace, session))
+        if not worker and len(self.workspace_workers(workspace)) >= MAX_SESSIONS:
+            raise ValueError("session_limit")
+        self.prune(db, workspace, session, reclaim_session=not row)
+        # A reclaimed implicit session may later be recreated. A fresh epoch
+        # seed prevents that from looking like the old interpreter survived.
+        epoch = row["epoch"] if row else 1 + (secrets.randbits(48) if payload.get("projection") else 0)
         previous = db.execute("""
             SELECT id FROM code_cells WHERE workspace=? AND session=? ORDER BY rowid DESC LIMIT 1
         """, (workspace, session)).fetchone()
@@ -355,8 +480,10 @@ class CodeMode:
                 INSERT INTO code_cells (id,workspace,session,epoch,source,label,previous,accepted,timeout,phase)
                 VALUES (?,?,?,?,?,?,?,?,?,'accepted')
             """, (id, workspace, session, epoch, source, label, previous["id"] if previous else None, time.time(), timeout))
+        if payload.get("sdk_token"):
+            self.sdk_contexts[id] = {"token": payload["sdk_token"], "conversation": payload.get("conversation"), "names": payload["sdk_names"],
+                                     "count": 0, "last_seq": 0}
         key = (workspace, session)
-        worker = self.workers.get(key)
         if not worker:
             try:
                 worker = Worker(self, workspace, session, epoch)
@@ -368,6 +495,40 @@ class CodeMode:
             worker.start()
         self.dispatch(db, worker)
         return id
+
+    def prune(self, db, workspace, session, reclaim_session):
+        victims = set()
+        reclaimed = None
+        sessions = db.execute("""
+            SELECT s.session, MAX(c.rowid) AS recent FROM code_sessions s
+            LEFT JOIN code_cells c ON s.workspace=c.workspace AND s.session=c.session
+            WHERE s.workspace=? GROUP BY s.session ORDER BY recent
+        """, (workspace,)).fetchall()
+        if reclaim_session and len(sessions) >= MAX_RETAINED_SESSIONS:
+            reclaimed = next((row["session"] for row in sessions if (workspace, row["session"]) not in self.workers), None)
+            if reclaimed is None:
+                raise ValueError("session_limit")
+        # Keep each session's most recent cell even under aggregate pressure.
+        latest = {row[0] for row in db.execute("SELECT MAX(rowid) FROM code_cells WHERE workspace=? AND session IS NOT ? GROUP BY session", (workspace, reclaimed))}
+        finished = db.execute("SELECT rowid, id, session FROM code_cells WHERE workspace=? AND finished IS NOT NULL ORDER BY rowid DESC",
+                              (workspace,)).fetchall()
+        retained = len(latest)
+        per_session = 0
+        for row in finished:
+            same = row["session"] == session
+            if row["session"] == reclaimed or (row["rowid"] not in latest and
+                    (retained >= MAX_RETAINED_CELLS or same and per_session >= MAX_SESSION_CELLS)):
+                victims.add(row["id"])
+            else:
+                retained += int(row["rowid"] not in latest)
+                per_session += int(same)
+        with db:
+            db.executemany("DELETE FROM code_sdk_calls WHERE cell=?", [(id,) for id in victims])
+            db.executemany("DELETE FROM code_cells WHERE id=?", [(id,) for id in victims])
+            if reclaimed:
+                db.execute("DELETE FROM code_sessions WHERE workspace=? AND session=?", (workspace, reclaimed))
+        for id in victims:
+            self.log_path(workspace, id).unlink(missing_ok=True)
 
     def observe(self, db, workspace, session, id):
         cell = db.execute("""
@@ -407,18 +568,85 @@ class CodeMode:
                 "outcome": json.loads(cell["outcome"]) if cell["outcome"] else None,
                 "log_bytes": cell["log_bytes"], "log_truncated": bool(cell["log_truncated"])}
 
+    def output_sections(self, cell):
+        remaining = cell["log_bytes"]
+        if remaining:
+            with self.log_path(cell["workspace"], cell["id"]).open("rb") as file:
+                while remaining:
+                    line = file.readline(remaining)
+                    if not line.endswith(b"\n"):
+                        raise RuntimeError("Committed Code Mode output is missing")
+                    remaining -= len(line)
+                    record = json.loads(line)
+                    yield record["stream"], base64.b64decode(record["base64"], validate=True).decode(errors="replace")
+        outcome = cell["outcome"]
+        if outcome:
+            value = json.loads(outcome).get("value", {})
+            if value.get("kind") == "json":
+                yield "value (JSON)", json.dumps(value["data"], separators=(",", ":"))
+
+    def project(self, db, workspace, cell, since, budget):
+        row = db.execute("SELECT * FROM code_cells WHERE id=? AND workspace=?", (cell["id"], workspace)).fetchone()
+        offset, sections, progress = 0, [], None
+        for kind, text in self.output_sections(row):
+            end = offset + len(text)
+            if kind == "progress":
+                progress = text[:160]
+            if budget and since < end:
+                piece = text[max(0, since - offset):][:budget]
+                if piece:
+                    if sections and sections[-1]["kind"] == kind:
+                        sections[-1]["text"] += piece
+                    elif len(sections) >= 24:
+                        budget = 0
+                        offset = end
+                        continue
+                    else:
+                        sections.append({"kind": kind, "text": piece})
+                    budget -= len(piece)
+            offset = end
+        if since > offset:
+            raise ValueError("invalid_offset")
+        next_since = since + sum(len(section["text"]) for section in sections)
+        outcome = cell["outcome"] or {}
+        if "value" in outcome:
+            outcome["value"].pop("data", None)
+        journal = db.execute("SELECT seq, name, state, result FROM code_sdk_calls WHERE cell=? ORDER BY seq DESC LIMIT 8", (cell["id"],))
+        pending = db.execute("SELECT COUNT(*) FROM code_sdk_calls WHERE cell=? AND state IN ('intent','unresolved')", (cell["id"],)).fetchone()[0]
+        return {"id": cell["id"], "session": cell["session"], "epoch": cell["epoch"], "current_epoch": cell["current_epoch"],
+                "loss": cell["loss"], "prev": cell["previous"], "status": cell["status"],
+                "label": cell["label"], "source_head": cell["source_head"], "ms": cell["elapsed_ms"],
+                "first_cell": not cell["previous"], "behind": cell["behind"], "start_ack_overdue": cell["start_ack_overdue"],
+                "worker_last_message_at": cell["worker_last_message_at"], "progress": progress,
+                "cancel_reason": cell["cancel_reason"], "runtime_unverified": cell.get("runtime_unverified", False),
+                "outcome": outcome or None, "log_truncated": cell["log_truncated"],
+                "next_since": next_since, "more": next_since < offset, "sections": sections,
+                "sdk_unresolved": pending, "sdk_recent": [{**dict(event), "result": json.loads(event["result"]) if event["result"] else None} for event in journal]}
+
     def action(self, workspace, action, payload):
         session, id = payload.get("session"), payload.get("id")
-        if action != "reset-container" and (not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", session)):
+        projection = payload.get("projection", False)
+        if (projection or action != "reset-container") and (not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", session)):
             raise ValueError("invalid_session")
         if id is not None and (not isinstance(id, str) or not re.fullmatch(r"CELL-[0-9a-f]{24}", id)):
             raise ValueError("invalid_cell_id")
-        wait = payload.get("wait_seconds", 0)
+        wait = payload.get("wait_seconds", 1 if projection else 0)
         if type(wait) not in (int, float) or not 0 <= wait <= 5:
             raise ValueError("invalid_wait")
+        since, budget = payload.get("since", 0), payload.get("max_chars", 4000)
+        if projection and (type(since) is not int or not 0 <= since <= 4 * MAX_LOG or type(budget) is not int or not 1 <= budget <= CHUNK_SIZE):
+            raise ValueError("invalid_projection")
         mutex = self.mutex(workspace)
         runtime_unverified = False
         with mutex, closing(self.connect()) as db:
+            if projection and (action != "submit" or not payload.get("allow_create")):
+                if not db.execute("SELECT 1 FROM code_sessions WHERE workspace=? AND session=?", (workspace, session)).fetchone():
+                    raise ValueError("session_not_found")
+            if projection and action == "submit":
+                names = payload.get("sdk_names")
+                if (not bridge.configured() or not payload.get("sdk_token") or not isinstance(names, list) or not 1 <= len(names) <= 128
+                        or any(not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", name) for name in names)):
+                    raise ValueError("code_mode_unavailable")
             if action != "log":
                 try:
                     self.ensure(workspace, start=action == "submit")
@@ -429,21 +657,32 @@ class CodeMode:
                         raise
                     runtime_unverified = True
             if action == "reset-container":
-                self.fence(workspace)
+                shell_lost = self.fence(workspace)
                 affected = self.lose(workspace, "container_reset")
                 self.generations[workspace] = None
-                self.generations[workspace] = self.container(workspace, start=True)
+                status = "reset"
+                try:
+                    self.generations[workspace] = self.container(workspace, start=True)
+                except (RuntimeError, subprocess.SubprocessError):
+                    if not projection:
+                        raise
+                    status = "container_unavailable"
+                if projection:
+                    return {**self.reset_projection(db, workspace, session, affected, status), "shell_lost": shell_lost}
                 return {"affected": affected}
             if action == "reset-interpreter":
                 worker = self.workers.get((workspace, session))
                 if worker:
                     self.stop_worker(workspace, worker)
-                return {"affected": self.lose(workspace, "interpreter_reset", session)}
+                affected = self.lose(workspace, "interpreter_reset", session)
+                return self.reset_projection(db, workspace, session, affected, "reset") if projection else {"affected": affected}
             if action == "submit":
                 id = self.submit(db, workspace, session, payload)
             cell = self.observe(db, workspace, session, id)
             id = cell["id"]
             if action == "cancel":
+                if projection and since:
+                    self.project(db, workspace, cell, since, 0)  # Validate the cursor before requesting cancellation.
                 self.cancel(db, self.workers.get((workspace, session)), id, "requested")
                 cell = self.observe(db, workspace, session, id)
             if action == "log":
@@ -467,7 +706,19 @@ class CodeMode:
                 cell = self.observe(db, workspace, session, id)
         if runtime_unverified:
             cell["runtime_unverified"] = True
+        if projection:
+            with mutex, closing(self.connect()) as db:
+                cell = self.observe(db, workspace, session, id)
+                if runtime_unverified:
+                    cell["runtime_unverified"] = True
+                return self.project(db, workspace, cell, since, budget)
         return cell
+
+    def reset_projection(self, db, workspace, session, affected, status):
+        current = next(item for item in affected if item["session"] == session)
+        latest = self.observe(db, workspace, session, None)
+        return {"status": status, "session": session, "epoch": current["epoch"], "loss": current["loss"], "affected": affected,
+                "id": latest["id"], "prev": latest["previous"]}
 
     def destroy(self, workspace):
         for worker in self.workspace_workers(workspace):
@@ -475,6 +726,9 @@ class CodeMode:
             with self.registry:
                 self.workers.pop((workspace, worker.session))
         with closing(self.connect()) as db, db:
+            for row in db.execute("SELECT id FROM code_cells WHERE workspace=? AND finished IS NULL", (workspace,)):
+                self.sdk_contexts.pop(row["id"], None)
+            db.execute("DELETE FROM code_sdk_calls WHERE cell IN (SELECT id FROM code_cells WHERE workspace=?)", (workspace,))
             db.execute("DELETE FROM code_cells WHERE workspace=?", (workspace,))
             db.execute("DELETE FROM code_sessions WHERE workspace=?", (workspace,))
         self.generations.pop(workspace, None)

@@ -1,5 +1,4 @@
-# Internal prototype entry point. The caller supplies the authenticated user;
-# public session resolution and the SDK bridge belong to the next stage.
+# Internal entry point. The caller supplies the authenticated user.
 class WorkspaceCodeMode
   ACTIONS = %w[submit observe cancel log reset-interpreter reset-container].freeze
 
@@ -26,7 +25,7 @@ class WorkspaceCodeMode
   def call(action, payload = {})
     raise ArgumentError, "Unknown Code Mode action" unless ACTIONS.include?(action)
 
-    workspace = action == "submit" ? workspace! : @user.workspaces.find_by!(managed_code_mode: true)
+    workspace = action == "submit" && payload.fetch("allow_create", true) ? workspace! : @user.workspaces.find_by!(managed_code_mode: true)
     @runner.request(:post, "/workspaces/#{workspace.runner_handle}/code-mode/#{action}", payload)
   end
 end

@@ -11,6 +11,19 @@ import { InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { LaterBenderApi } from "./api.js";
 import { registerTools } from "./tools.js";
+import {
+  bridgeAuthorized,
+  implicitSession,
+  registerCodeModeTools,
+  sdkRequest,
+} from "./code-mode.js";
+import { z } from "zod";
+
+const sdkInput = z.strictObject({
+  name: z.string().max(80),
+  args: z.record(z.string(), z.unknown()),
+  conversation: z.string().max(1024).optional(),
+});
 
 const resourceUrl = new URL(
   process.env.MCP_RESOURCE_URL ||
@@ -118,6 +131,47 @@ export function createApp(
     verifier: { verifyAccessToken: tokenVerifier },
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceUrl),
   }) as RequestHandler;
+  app.post(
+    "/internal/code-mode/sdk",
+    (request, response, next) => {
+      if (!bridgeAuthorized(request.header("X-Code-Mode-Key"))) {
+        response.sendStatus(404);
+        return;
+      }
+      next();
+    },
+    auth,
+    async (request, response) => {
+      const parsed = sdkInput.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(422).json({
+          error: {
+            code: "validation_failed",
+            message: "Invalid SDK request",
+            retryable: false,
+          },
+        });
+        return;
+      }
+      const { conversation, name, args } = parsed.data;
+      try {
+        const api = apiFactory(
+          request.auth!.token,
+          conversation,
+          response.locals.requestId,
+        );
+        response.json(await sdkRequest(api, name, args));
+      } catch {
+        response.status(503).json({
+          error: {
+            code: "backend_unavailable",
+            message: "LB operation outcome could not be confirmed",
+            retryable: false,
+          },
+        });
+      }
+    },
+  );
   app.all("/mcp", auth, async (request, response) => {
     const server = new McpServer(
       { name: "later-bender", version: "0.1.0" },
@@ -135,13 +189,16 @@ export function createApp(
       (session): session is string =>
         typeof session === "string" && session.length > 0,
     );
-    registerTools(
+    const api = apiFactory(
+      request.auth!.token,
+      conversationId,
+      response.locals.requestId,
+    );
+    registerTools(server, api);
+    registerCodeModeTools(
       server,
-      apiFactory(
-        request.auth!.token,
-        conversationId,
-        response.locals.requestId,
-      ),
+      api,
+      implicitSession(request.auth!.clientId, meta),
     );
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
