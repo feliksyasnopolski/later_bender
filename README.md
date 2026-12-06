@@ -14,6 +14,17 @@ of the same canonical state.
 
 `<screenshot: Later Bender Tasks board with several LB-* tasks, project scope in the sidebar, and a selected task detail pane>`
 
+## Product and architecture guide
+
+This README is an overview, not the complete contract. For verified domain
+semantics, model workflows, Code Mode, and execution boundaries, see the
+[product guide](docs/product-guide.md). For exact browser API and MCP contract
+entry points, see [API and client contracts](docs/client-contracts.md). The
+[Remote Agent runtime](docs/remote-agent-runtime.md) describes its protocol.
+[`AGENTS.md`](AGENTS.md) is the engineering entry point and
+[`OPERATIONS.md`](OPERATIONS.md) remains authoritative for validation and
+deployment. These guides describe shipped behavior, not proposed features.
+
 ## Why this exists
 
 Long model conversations are useful working memory and terrible durable storage.
@@ -54,7 +65,7 @@ cross-process invalidation fanout.
 
 `<screenshot: global Search showing mixed Task, Note, and File results, including a File result with a line/page locator>`
 
-## The model-facing part is the point
+## Model workflows
 
 Later Bender's MCP interface is shaped around workflows models already perform
 well: fuzzy recall, exact fetch, bounded evidence reads, explicit mutation, and
@@ -73,9 +84,9 @@ read_workspace_file    promote_workspace_file
 list_workspace_targets list_credentials
 ```
 
-The full surface also includes batch fetches, exact Note editing, File ingestion
-and egress, archive extraction, Workspace transcripts/output/cancellation, and
-Remote-Agent-aware Workspace placement.
+The product guide covers the current workflows, including work contexts,
+Code Mode and its effect journal, the JavaScript SDK, Files, Credentials, and
+Workspace execution.
 
 ### Recall first, fetch exact state second
 
