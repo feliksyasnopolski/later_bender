@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ApiError, type FileEgress, LaterBenderApi } from "./api.js";
 import { registerWorkspaceTools } from "./workspace.js";
+import { retrieveWebpage, WebpageError } from "./webpage.js";
 
 const statuses = z.enum(["backlog", "ready", "doing", "done", "dropped"]);
 const priorities = z.enum(["low", "normal", "high"]);
@@ -613,6 +614,40 @@ function egressMetadata(file: FileEgress) {
 }
 
 export function registerTools(server: McpServer, api: LaterBenderApi): void {
+  server.registerTool(
+    "retrieve_webpage",
+    {
+      description:
+        "Fetch one public HTTP(S) webpage and return its mdream-converted Markdown with source/final URL and HTTP status. Does not execute JavaScript. Private/local destinations and unsafe redirects are rejected; output may be explicitly marked truncated.",
+      inputSchema: z.object({ url: z.string().min(1).max(4096) }).strict(),
+      annotations: { ...readAnnotations, openWorldHint: true },
+    },
+    async ({ url }) => {
+      try {
+        const webpage = await retrieveWebpage(url);
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(webpage) }],
+          structuredContent: webpage,
+        };
+      } catch (error) {
+        const code =
+          error instanceof WebpageError ? error.code : "fetch_failed";
+        const message =
+          error instanceof WebpageError
+            ? error.message
+            : "Could not retrieve the public webpage";
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify({ error: { code, message } }),
+            },
+          ],
+          isError: true,
+        };
+      }
+    },
+  );
   const nativeCapabilities = [
     {
       name: "memory.search",
@@ -710,6 +745,14 @@ export function registerTools(server: McpServer, api: LaterBenderApi): void {
         "get_workspace_execution",
         "read_workspace_execution_output",
       ],
+    },
+    {
+      name: "web.retrieve",
+      description:
+        "Read public webpages as Markdown without browser execution.",
+      workflow:
+        "Call retrieve_webpage({url}) once for a public HTTP(S) page. The response includes source_url, final_url, http_status, and Markdown; inspect truncated before relying on completeness. Private destinations and unsafe redirects are rejected.",
+      tools: ["retrieve_webpage"],
     },
     {
       name: "execution.sessions",

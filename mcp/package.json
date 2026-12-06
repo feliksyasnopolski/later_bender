@@ -13,7 +13,10 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
     "express": "^5.1.0",
+    "ipaddr.js": "^2.5.0",
     "json-schema-to-typescript": "^15.0.4",
+    "mdream": "^2.2.1",
+    "undici": "^7.30.5",
     "zod": "^4.1.12"
   },
   "devDependencies": {
